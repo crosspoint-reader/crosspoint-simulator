@@ -1,11 +1,24 @@
 #include "SimulatorLifecycle.h"
 #include "HalGPIO.h"
+#include "SimPosixCompat.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
+
+#ifdef _WIN32
+#include <SDL.h>
+#include <string>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -45,11 +58,11 @@ WakeReason consumeWakeReason() {
     return WakeReason::None;
   }
 
+  // Compare before clearing: on Windows _putenv_s() can invalidate the pointer
+  // getenv() returned.
+  const WakeReason reason = std::strcmp(value, "power") == 0 ? WakeReason::PowerButton : WakeReason::None;
   unsetenv(kWakeReasonEnv);
-  if (std::strcmp(value, "power") == 0) {
-    return WakeReason::PowerButton;
-  }
-  return WakeReason::None;
+  return reason;
 }
 
 [[noreturn]] void rebootAsPowerWake() {
@@ -69,9 +82,58 @@ WakeReason consumeWakeReason() {
   // or terminate the relaunched instance.
   promoteAfterWakeValue(kInputScriptEnv, kInputScriptAfterWakeEnv);
   promoteAfterWakeValue(kScreenshotsEnv, kScreenshotsAfterWakeEnv);
+#ifdef _WIN32
+  // Windows has no exec that keeps the process: _execvp starts a new process
+  // and ends this one, so whoever waits on the simulator (a QA script,
+  // `timeout`) returns before the woken instance has run and loses its exit
+  // status. Close this window, run the woken instance from this process's own
+  // command line (its quoting and Unicode intact; the environment set above is
+  // inherited), wait, and exit with its status. Each sleep adds one waiting
+  // process; a kill-on-close job ends the woken ones if a waiter is killed.
+  SDL_Quit();
+  std::fflush(nullptr);
+  // The job handle stays open on purpose: closing it is what kills the job.
+  if (HANDLE job = CreateJobObjectW(nullptr, nullptr)) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
+                            sizeof(limits));
+    AssignProcessToJobObject(job, GetCurrentProcess());
+  }
+  // The program by its own path, however long: GetModuleFileNameW fills the
+  // whole buffer when the path does not fit, so the buffer grows until it does.
+  // The command line keeps the arguments.
+  std::wstring program(MAX_PATH, L'\0');
+  DWORD programLength = 0;
+  while ((programLength = GetModuleFileNameW(nullptr, program.data(),
+                                             static_cast<DWORD>(program.size()))) ==
+             program.size() &&
+         program.size() < 65536)
+    program.resize(program.size() * 2);
+  if (programLength == 0 || programLength >= program.size()) {
+    std::fprintf(stderr, "SimulatorLifecycle: GetModuleFileNameW failed (%lu)\n",
+                 GetLastError());
+  } else {
+    program.resize(programLength);
+    std::wstring commandLine = GetCommandLineW();
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (CreateProcessW(program.c_str(), commandLine.data(), nullptr, nullptr, TRUE,
+                       0, nullptr, nullptr, &startup, &child)) {
+      WaitForSingleObject(child.hProcess, INFINITE);
+      DWORD status = 1;
+      GetExitCodeProcess(child.hProcess, &status);
+      _exit(static_cast<int>(status));
+    }
+    std::fprintf(stderr, "SimulatorLifecycle: CreateProcessW failed (%lu)\n",
+                 GetLastError());
+  }
+#else
   execvp(gArgv[0], gArgv);
-
   std::perror("execvp");
+#endif
   _exit(1);
 }
 
