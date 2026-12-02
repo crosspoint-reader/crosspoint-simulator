@@ -14,6 +14,7 @@
      defined(SIMULATOR_DEVICE_X4_CLASSIC) + defined(SIMULATOR_DEVICE_STICKY) + \
      defined(SIMULATOR_DEVICE_PAPERMONO) +                                     \
      defined(SIMULATOR_DEVICE_METALIO_EINK4) +                                 \
+     defined(SIMULATOR_DEVICE_METALIO_EINK4_PLUS) +                            \
      defined(SIMULATOR_DEVICE_EEGO_A4) + defined(SIMULATOR_DEVICE_PICCO)) > 1
 #error "Select at most one simulated device"
 #endif
@@ -31,6 +32,11 @@
      defined(SIMULATOR_DEVICE_METALIO_EINK4)) &&                               \
     (defined(SIMULATOR_DISPLAY_UC8179) || defined(SIMULATOR_DISPLAY_UC8279))
 #error "This device uses SSD1677; do not select an Xteink controller override"
+#endif
+
+#if defined(SIMULATOR_DEVICE_METALIO_EINK4_PLUS) &&                            \
+    (defined(SIMULATOR_DISPLAY_UC8179) || defined(SIMULATOR_DISPLAY_UC8279))
+#error "Metalio E-Ink 4 Plus uses EPDiy; do not select an Xteink controller override"
 #endif
 
 #if defined(SIMULATOR_DEVICE_EEGO_A4) &&                                       \
@@ -55,6 +61,7 @@
 #undef FREEINK_DEVICE_STICKY
 #undef FREEINK_DEVICE_PAPERMONO
 #undef FREEINK_DEVICE_METALIO_EINK4
+#undef FREEINK_DEVICE_METALIO_EINK4_PLUS
 #undef FREEINK_DEVICE_EEGO_A4
 #undef FREEINK_DEVICE_PICCO
 
@@ -72,11 +79,18 @@
 
 #if defined(SIMULATOR_DEVICE_METALIO_EINK4)
 #define FREEINK_DEVICE_METALIO_EINK4 1
-#define FREEINK_CAP_HAPTIC 1
 #else
 #define FREEINK_DEVICE_METALIO_EINK4 0
-#define FREEINK_CAP_HAPTIC 0
 #endif
+
+#if defined(SIMULATOR_DEVICE_METALIO_EINK4_PLUS)
+#define FREEINK_DEVICE_METALIO_EINK4_PLUS 1
+#else
+#define FREEINK_DEVICE_METALIO_EINK4_PLUS 0
+#endif
+
+#define FREEINK_CAP_HAPTIC                                                     \
+  (FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS)
 
 #if defined(SIMULATOR_DEVICE_PICCO)
 #define FREEINK_DEVICE_X4 0
@@ -105,6 +119,15 @@
 #define FREEINK_DEVICE_PAPERMONO 0
 #define FREEINK_CAP_TOUCH 1
 #define FREEINK_CAP_FRONTLIGHT 0
+#elif defined(SIMULATOR_DEVICE_METALIO_EINK4_PLUS)
+#define FREEINK_DEVICE_X4 0
+#define FREEINK_DEVICE_X3 0
+#define FREEINK_DEVICE_X4PRO 0
+#define FREEINK_DEVICE_X4CLASSIC 0
+#define FREEINK_DEVICE_STICKY 0
+#define FREEINK_DEVICE_PAPERMONO 0
+#define FREEINK_CAP_TOUCH 1
+#define FREEINK_CAP_FRONTLIGHT 1
 #elif defined(SIMULATOR_DEVICE_PAPERMONO)
 #define FREEINK_DEVICE_X4 0
 #define FREEINK_DEVICE_X3 0
@@ -163,7 +186,8 @@
 
 #define FREEINK_MCU_C3 (FREEINK_DEVICE_X3 || FREEINK_DEVICE_X4)
 #define FREEINK_CAP_WARMLIGHT                                                  \
-  (FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO)
+  (FREEINK_DEVICE_X4PRO || FREEINK_DEVICE_METALIO_EINK4_PLUS ||                \
+   FREEINK_DEVICE_EEGO_A4 || FREEINK_DEVICE_PICCO)
 
 namespace BoardConfig {
 
@@ -176,8 +200,20 @@ enum class Board {
   Sticky,
   PaperMono,
   MetalioEInk4,
+  MetalioEInk4Plus,
   EegoA4,
   Picco,
+  OnePage,
+};
+
+enum class InputStyle : uint8_t {
+  XteinkAdcLadder,
+  DigitalButtons,
+  DigitalConfirmBackHold,
+  DigitalConfirmPowerHold,
+  DigitalFiveKey,
+  DigitalTwoButton,
+  OnePageAdcLadder,
 };
 
 enum class DisplayController {
@@ -189,6 +225,7 @@ enum class DisplayController {
   UC8279 = 6,
   UC8179 = 7,
   UC8279C = 8,
+  Epdiy = 9,
 };
 
 enum class TouchController : uint8_t {
@@ -216,6 +253,7 @@ struct ViewableInsets {
 struct BoardProfile {
   Board board;
   const char *name;
+  InputStyle inputStyle;
   DisplayController displayController;
   uint8_t displayControllerVariant;
   struct {
@@ -235,6 +273,7 @@ struct BoardProfile {
   uint8_t tabBarHeightPct = 100;
   uint8_t tabBarWidthPct = 100;
   uint8_t wifiMaxTxPower = 0;
+  float uiScale = 1.0f;
 };
 
 #if defined(SIMULATOR_DISPLAY_UC8179)
@@ -254,30 +293,36 @@ inline constexpr uint8_t X4_DISPLAY_CONTROLLER_VARIANT = 0;
 #endif
 
 inline constexpr BoardProfile XTEINK_X4 = {Board::XteinkX4, "xteink_x4",
+                                           InputStyle::XteinkAdcLadder,
                                            X4_DISPLAY_CONTROLLER,
                                            X4_DISPLAY_CONTROLLER_VARIANT,
                                            {4, 5}};
 inline constexpr BoardProfile XTEINK_X3 = {Board::XteinkX3, "xteink_x3",
+                                           InputStyle::XteinkAdcLadder,
                                            DisplayController::UC8253, 0, {4, 5}};
 inline constexpr BoardProfile XTEINK_X3_UC8279 = {
-    Board::XteinkX3Uc8279, "xteink_x3_uc8279", DisplayController::UC8279, 0,
-    {4, 5}};
+    Board::XteinkX3Uc8279, "xteink_x3_uc8279", InputStyle::XteinkAdcLadder,
+    DisplayController::UC8279, 0, {4, 5}};
 inline constexpr BoardProfile XTEINK_X4_PRO = {
-    Board::XteinkX4Pro, "xteink_x4_pro", X4_DISPLAY_CONTROLLER,
+    Board::XteinkX4Pro, "xteink_x4_pro", InputStyle::DigitalButtons,
+    X4_DISPLAY_CONTROLLER,
     X4_DISPLAY_CONTROLLER_VARIANT, {0, 7}, {}, 800, 480,
     {TouchController::Gt911}};
 inline constexpr BoardProfile XTEINK_X4_CLASSIC = {
-    Board::XteinkX4Classic, "xteink_x4_classic", X4_DISPLAY_CONTROLLER,
+    Board::XteinkX4Classic, "xteink_x4_classic", InputStyle::DigitalButtons,
+    X4_DISPLAY_CONTROLLER,
     X4_DISPLAY_CONTROLLER_VARIANT, {0, 7}, {9, 7, 3, 7}};
 inline constexpr BoardProfile STICKY = {
-    Board::Sticky, "sticky", DisplayController::SSD1677, 0, {5, 6}, {}, 800,
-    480, {TouchController::Gt911}};
+    Board::Sticky, "sticky", InputStyle::DigitalConfirmPowerHold,
+    DisplayController::SSD1677, 0, {5, 6}, {}, 800, 480, {TouchController::Gt911}};
 inline constexpr BoardProfile PAPER_MONO = {
-    Board::PaperMono, "m5stack_paper_mono", DisplayController::SSD1677, 0,
-    {0, 7}, {9, 7, 3, 7}, 800, 480, {TouchController::Ft6336u}};
+    Board::PaperMono, "m5stack_paper_mono", InputStyle::DigitalTwoButton,
+    DisplayController::SSD1677, 0, {0, 7}, {9, 7, 3, 7}, 800, 480,
+    {TouchController::Ft6336u}};
 
 inline constexpr BoardProfile METALIO_EINK4 = {Board::MetalioEInk4,
                                                "metalio_eink4",
+                                               InputStyle::DigitalButtons,
                                                DisplayController::SSD1677,
                                                0,
                                                {-1, -1},
@@ -285,9 +330,23 @@ inline constexpr BoardProfile METALIO_EINK4 = {Board::MetalioEInk4,
                                                800,
                                                480,
                                                {TouchController::Cst816s}};
+inline constexpr BoardProfile METALIO_EINK4_PLUS = {
+    .board = Board::MetalioEInk4Plus,
+    .name = "metalio_eink4_plus",
+    .inputStyle = InputStyle::DigitalButtons,
+    .displayController = DisplayController::Epdiy,
+    .displayControllerVariant = 0,
+    .input = {-1, -1},
+    .viewableInsets = {2, 2, 12, 2},
+    .displayWidth = 1216,
+    .displayHeight = 684,
+    .touch = {TouchController::Ft6336u},
+    .wifiMaxTxPower = 60,
+    .uiScale = 1.5f};
 
 inline constexpr BoardProfile EEGO_A4 = {Board::EegoA4,
                                          "eego_a4",
+                                         InputStyle::DigitalButtons,
                                          DisplayController::UC8279C,
                                          0,
                                          {5, 7},
@@ -303,32 +362,45 @@ inline constexpr BoardProfile EEGO_A4 = {Board::EegoA4,
                                          60};
 
 inline constexpr BoardProfile PICCO = {
-    Board::Picco, "picco", DisplayController::SSD1677, 0, {21, 9, 6}, {},
-    800,          480,     {TouchController::Tma525c}};
+    Board::Picco, "picco", InputStyle::DigitalButtons,
+    DisplayController::SSD1677, 0, {21, 9, 6}, {}, 800, 480,
+    {TouchController::Tma525c}};
+
+// OnePage (ESP32-C61): SSD1677 800x480, 4-key front ADC ladder on GPIO4 plus
+// side UP=6 / DOWN=9 keys, no touch or frontlight. Mirrors the firmware
+// profile so BoardConfig::isOnePage() callers compile; no simulator device
+// option selects it yet.
+inline constexpr BoardProfile ONEPAGE = {
+    Board::OnePage, "onepage", InputStyle::OnePageAdcLadder,
+    DisplayController::SSD1677, 0, {6, 9}, {0, 0, 0, 0}};
 
 #if defined(SIMULATOR_DEVICE_PICCO)
-inline BoardProfile ACTIVE = PICCO;
+inline constexpr BoardProfile DEFAULT_DEVICE = PICCO;
 #elif defined(SIMULATOR_DEVICE_EEGO_A4)
-inline BoardProfile ACTIVE = EEGO_A4;
+inline constexpr BoardProfile DEFAULT_DEVICE = EEGO_A4;
 #elif defined(SIMULATOR_DEVICE_METALIO_EINK4)
-inline BoardProfile ACTIVE = METALIO_EINK4;
+inline constexpr BoardProfile DEFAULT_DEVICE = METALIO_EINK4;
+#elif defined(SIMULATOR_DEVICE_METALIO_EINK4_PLUS)
+inline constexpr BoardProfile DEFAULT_DEVICE = METALIO_EINK4_PLUS;
 #elif defined(SIMULATOR_DEVICE_PAPERMONO)
-inline BoardProfile ACTIVE = PAPER_MONO;
+inline constexpr BoardProfile DEFAULT_DEVICE = PAPER_MONO;
 #elif defined(SIMULATOR_DEVICE_STICKY)
-inline BoardProfile ACTIVE = STICKY;
+inline constexpr BoardProfile DEFAULT_DEVICE = STICKY;
 #elif defined(SIMULATOR_DEVICE_X4_PRO)
-inline BoardProfile ACTIVE = XTEINK_X4_PRO;
+inline constexpr BoardProfile DEFAULT_DEVICE = XTEINK_X4_PRO;
 #elif defined(SIMULATOR_DEVICE_X4_CLASSIC)
-inline BoardProfile ACTIVE = XTEINK_X4_CLASSIC;
+inline constexpr BoardProfile DEFAULT_DEVICE = XTEINK_X4_CLASSIC;
 #elif defined(SIMULATOR_DEVICE_X3)
 #if defined(SIMULATOR_DISPLAY_UC8279)
-inline BoardProfile ACTIVE = XTEINK_X3_UC8279;
+inline constexpr BoardProfile DEFAULT_DEVICE = XTEINK_X3_UC8279;
 #else
-inline BoardProfile ACTIVE = XTEINK_X3;
+inline constexpr BoardProfile DEFAULT_DEVICE = XTEINK_X3;
 #endif
 #else
-inline BoardProfile ACTIVE = XTEINK_X4;
+inline constexpr BoardProfile DEFAULT_DEVICE = XTEINK_X4;
 #endif
+
+inline BoardProfile ACTIVE = DEFAULT_DEVICE;
 
 inline bool selectDevice(Board board) {
   switch (board) {
@@ -353,6 +425,9 @@ inline bool selectDevice(Board board) {
   case Board::MetalioEInk4:
     ACTIVE = METALIO_EINK4;
     return true;
+  case Board::MetalioEInk4Plus:
+    ACTIVE = METALIO_EINK4_PLUS;
+    return true;
   case Board::PaperMono:
     ACTIVE = PAPER_MONO;
     return true;
@@ -361,6 +436,9 @@ inline bool selectDevice(Board board) {
     return true;
   case Board::Picco:
     ACTIVE = PICCO;
+    return true;
+  case Board::OnePage:
+    ACTIVE = ONEPAGE;
     return true;
   }
   return false;
@@ -371,16 +449,22 @@ inline bool isX4Classic() { return ACTIVE.board == Board::XteinkX4Classic; }
 inline bool isSticky() { return ACTIVE.board == Board::Sticky; }
 inline bool isPaperMono() { return ACTIVE.board == Board::PaperMono; }
 inline bool isMetalioEInk4() { return ACTIVE.board == Board::MetalioEInk4; }
+inline bool isMetalioEInk4Plus() { return ACTIVE.board == Board::MetalioEInk4Plus; }
 inline bool isEegoA4() { return ACTIVE.board == Board::EegoA4; }
 inline bool isPicco() { return ACTIVE.board == Board::Picco; }
+inline bool isOnePage() { return ACTIVE.board == Board::OnePage; }
 inline bool hasTouch() {
-  return isX4Pro() || isSticky() || isPaperMono() || isMetalioEInk4() ||
+  return isX4Pro() || isSticky() || isPaperMono() || isMetalioEInk4() || isMetalioEInk4Plus() ||
          isEegoA4() || isPicco();
 }
-inline bool hasHomeKey() { return isX4Pro() || isMetalioEInk4() || isEegoA4(); }
-inline bool hasPwmFrontlight() { return isX4Pro() || isPaperMono(); }
+inline bool hasHomeKey() { return isX4Pro() || isMetalioEInk4() || isEegoA4() || isMetalioEInk4Plus(); }
+inline bool hasPwmFrontlight() { return isX4Pro() || isPaperMono() || isMetalioEInk4Plus(); }
 inline bool hasI2cFrontlight() { return isEegoA4() || isPicco(); }
 
 inline void holdPowerRails() {}
 
 } // namespace BoardConfig
+
+namespace freeink::metalioplus {
+inline bool powerKeyHeld() { return true; }
+} // namespace freeink::metalioplus

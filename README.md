@@ -75,6 +75,10 @@ these flags:
   BOOT/confirm, P to power, and Up/Down to volume; Page Up/Page Down model
   cover Prev/Next. Escape and Left/Right are disabled because this board has no corresponding buttons.
   See [the profile contract and verification](docs/metalio-eink4.md).
+- `-DSIMULATOR_DEVICE_METALIO_EINK4_PLUS` selects the Metalio E-Ink 4 Plus's 4.7" 1216x684
+  EPDiy profile with FT6336U-compatible touch, cover Home-key input, RTC, tilt
+  availability, haptics, and dual-channel PWM warm/cool frontlight state. See
+  [the profile contract and verification](docs/metalio-eink4-plus.md).
 - `-DSIMULATOR_DEVICE_EEGO_A4` selects the EEGO A4's 768x552 UC8279C
   profile, GSLX680-compatible touch, RTC and optional warm/cool I2C frontlight.
   Up/Down and P are its only physical buttons; H models the touch controller's
@@ -94,7 +98,8 @@ profiles plus `simulator_sticky`, `simulator_x3_uc8279`, `simulator_x4_uc8179`,
 `simulator_x4_uc8279`, `simulator_x4_pro_uc8179`, and
 `simulator_x4_pro_uc8279`, the three `simulator_x4_classic` controller
 variants, plus `simulator_papermono`, `simulator_metalio_eink4`,
-`simulator_eego_a4`, `simulator_eego_a4_no_frontlight` and `simulator_picco`. The UC8279
+`simulator_metalio_eink4_plus`, `simulator_eego_a4`,
+`simulator_eego_a4_no_frontlight` and `simulator_picco`. The UC8279
 X4 Pro path mirrors current FreeInk SDK support but remains pending validation on physical UC8279 X4 Pro
 hardware.
 
@@ -214,7 +219,8 @@ tests possible without desktop-control permissions:
   `SWIPE:<x1>,<y1>,<x2>,<y2>[,<duration-milliseconds>]`. Coordinates are in
   displayed logical pixels, so they match UI layouts and screenshots after the
   firmware changes orientation. Normalized coordinates from 0.0 to 1.0 are
-  also accepted for existing scripts.
+  also accepted for existing scripts. A scripted swipe moves the held contact
+  along a straight line over its duration.
 - `CROSSPOINT_SIM_SD` sets the folder used as the SD card (default `./fs_`).
   The firmware reopens the last book at boot, so start each scripted run with
   a fresh folder (or a known `.crosspoint/state.json`) when the script
@@ -222,10 +228,10 @@ tests possible without desktop-control permissions:
 - `CROSSPOINT_SIM_SCREENSHOTS` saves BMP screenshots as
   `<milliseconds>:<path>`, separated by semicolons. Create the destination
   directory before running the simulator.
+- `CROSSPOINT_SIM_WINDOW_SCALE=<0.25-8>` enlarges the window (e.g. `2`) without
+  changing the panel resolution, touch coordinates or screenshots. Default 1.
 - `CROSSPOINT_SIM_WINDOW_POS=<x>,<y>` places the window on the desktop
-  (default: the system picks). `CROSSPOINT_SIM_WINDOW_PERCENT` scales it, 10 to
-  400 (default 100); rendering keeps the panel size, but screenshots are taken
-  from the window, so keep 100 for full-size shots.
+  (default: the system picks).
 - `CROSSPOINT_SIM_SCREEN_TEXT=1` prints the text on screen after each display
   refresh, in reading order, as one serial line:
   `[SIM] SCREEN: 100% | SD card | books | / | « Home | Open | Up | Down`.
