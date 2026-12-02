@@ -14,16 +14,16 @@
 #include "Stream.h"
 
 struct NetworkClient::Impl {
-  explicit Impl(int socketFd) : fd(socketFd) {}
+  explicit Impl(SimSocket socketFd) : fd(socketFd) {}
   ~Impl() {
-    if (fd >= 0)
+    if (simSocketValid(fd))
       simCloseSocket(fd);
   }
 
-  int fd = -1;
+  SimSocket fd = kSimInvalidSocket;
 };
 
-NetworkClient::NetworkClient(int fd) : impl_(std::make_shared<Impl>(fd)) {}
+NetworkClient::NetworkClient(SimSocket fd) : impl_(std::make_shared<Impl>(fd)) {}
 
 int NetworkClient::connect(const char *host, uint16_t port) {
   if (!host || host[0] == '\0')
@@ -40,19 +40,19 @@ int NetworkClient::connect(const char *host, uint16_t port) {
   if (getaddrinfo(host, service, &hints, &results) != 0)
     return 0;
 
-  int fd = -1;
+  SimSocket fd = kSimInvalidSocket;
   for (addrinfo *addr = results; addr != nullptr; addr = addr->ai_next) {
     fd = ::socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
-    if (fd < 0)
+    if (!simSocketValid(fd))
       continue;
     if (::connect(fd, addr->ai_addr, addr->ai_addrlen) == 0)
       break;
     simCloseSocket(fd);
-    fd = -1;
+    fd = kSimInvalidSocket;
   }
   freeaddrinfo(results);
 
-  if (fd < 0)
+  if (!simSocketValid(fd))
     return 0;
 
   stop();
@@ -65,7 +65,7 @@ size_t NetworkClient::write(const uint8_t *buf, size_t size) {
     return 0;
   if (!impl_)
     return 0;
-  if (impl_->fd < 0)
+  if (!simSocketValid(impl_->fd))
     return 0;
 
   size_t writtenTotal = 0;
@@ -106,10 +106,10 @@ size_t NetworkClient::write(Stream &stream) {
 }
 
 void NetworkClient::stop() {
-  if (impl_ && impl_->fd >= 0) {
+  if (impl_ && simSocketValid(impl_->fd)) {
     simCloseSocket(impl_->fd);
-    impl_->fd = -1;
+    impl_->fd = kSimInvalidSocket;
   }
 }
 
-uint8_t NetworkClient::connected() { return (impl_ && impl_->fd >= 0) ? 1 : 0; }
+uint8_t NetworkClient::connected() { return (impl_ && simSocketValid(impl_->fd)) ? 1 : 0; }

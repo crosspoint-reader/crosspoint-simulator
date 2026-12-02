@@ -58,11 +58,11 @@ WakeReason consumeWakeReason() {
     return WakeReason::None;
   }
 
+  // Compare before clearing: on Windows _putenv_s() can invalidate the pointer
+  // getenv() returned.
+  const WakeReason reason = std::strcmp(value, "power") == 0 ? WakeReason::PowerButton : WakeReason::None;
   unsetenv(kWakeReasonEnv);
-  if (std::strcmp(value, "power") == 0) {
-    return WakeReason::PowerButton;
-  }
-  return WakeReason::None;
+  return reason;
 }
 
 [[noreturn]] void rebootAsPowerWake() {

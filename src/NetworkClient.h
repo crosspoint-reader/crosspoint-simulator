@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "SimSocketHandle.h"
 #include "WString.h"
 #include "Print.h"
 
@@ -12,7 +13,7 @@ class Stream;
 class NetworkClient : public Print {
 public:
   NetworkClient() {}
-  explicit NetworkClient(int fd);
+  explicit NetworkClient(SimSocket fd);
   virtual ~NetworkClient() {}
   virtual int connect(const char *host, uint16_t port);
   virtual size_t write(const uint8_t *buf, size_t size);

@@ -162,7 +162,7 @@ void parseArgs(const std::string &encoded,
   }
 }
 
-bool sendAll(int client, const void *data, size_t len) {
+bool sendAll(SimSocket client, const void *data, size_t len) {
   const auto *ptr = static_cast<const char *>(data);
 #ifdef MSG_NOSIGNAL
   constexpr int sendFlags = MSG_NOSIGNAL;
@@ -179,7 +179,7 @@ bool sendAll(int client, const void *data, size_t len) {
   return true;
 }
 
-void sendSimpleResponse(int client, int code, const char *message) {
+void sendSimpleResponse(SimSocket client, int code, const char *message) {
   const char *body = message ? message : "";
   std::ostringstream out;
   out << "HTTP/1.1 " << code << " " << reasonForStatus(code) << "\r\n"
@@ -190,7 +190,7 @@ void sendSimpleResponse(int client, int code, const char *message) {
   sendAll(client, out.str().data(), out.str().size());
 }
 
-void setSocketTimeouts(int client) {
+void setSocketTimeouts(SimSocket client) {
   timeval timeout{};
   timeout.tv_sec = 5;
   setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -272,7 +272,7 @@ std::vector<MultipartPart> parseMultipart(const std::string &contentType,
 
 // A request read off the socket, waiting for handleClient().
 struct PendingRequest {
-  int client = -1;
+  SimSocket client = kSimInvalidSocket;
   std::string method;
   std::string target;
   std::map<std::string, std::string> headers;
@@ -284,7 +284,7 @@ struct PendingRequest {
 
 // Reads the request line, headers and whole body. Returns false when no
 // header block arrives.
-bool readRequest(int client, PendingRequest &request) {
+bool readRequest(SimSocket client, PendingRequest &request) {
   std::string raw;
   char buffer[8192];
   while (raw.find("\r\n\r\n") == std::string::npos) {
@@ -355,7 +355,7 @@ struct WebServer::Impl {
       : port(crosspoint_simulator::mapFirmwarePort(serverPort)) {}
 
   int port;
-  int fd = -1;
+  SimSocket fd = kSimInvalidSocket;
   std::atomic<bool> active{false};
   std::thread worker;
   std::mutex queueMutex;
@@ -369,7 +369,7 @@ struct WebServer::Impl {
   std::vector<Middleware *> middlewares;
   std::vector<std::unique_ptr<Middleware>> ownedMiddlewares;
 
-  int currentClient = -1;
+  SimSocket currentClient = kSimInvalidSocket;
   HTTPMethod currentMethod = HTTP_GET;
   String currentUri = "/";
   std::vector<std::pair<String, String>> currentArgs;
@@ -459,7 +459,7 @@ struct WebServer::Impl {
   }
 
   void resetRequest() {
-    currentClient = -1;
+    currentClient = kSimInvalidSocket;
     currentMethod = HTTP_GET;
     currentUri = "/";
     currentArgs.clear();
@@ -474,7 +474,7 @@ struct WebServer::Impl {
   }
 
   void emitHeaders(WebServer &server, int code, const char *contentType, size_t bodyLen) {
-    if (headersSent || currentClient < 0)
+    if (headersSent || !simSocketValid(currentClient))
       return;
     std::ostringstream out;
     out << "HTTP/1.1 " << code << " " << reasonForStatus(code) << "\r\n";
@@ -541,7 +541,7 @@ void WebServer::begin() {
     return;
 
   impl_->fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (impl_->fd < 0) {
+  if (!simSocketValid(impl_->fd)) {
     LOG_ERR("WEB", "[SIM] WebServer socket failed: %s", strerror(errno));
     return;
   }
@@ -558,21 +558,21 @@ void WebServer::begin() {
     LOG_ERR("WEB", "[SIM] WebServer bind 127.0.0.1:%d failed: %s", impl_->port,
             strerror(errno));
     simCloseSocket(impl_->fd);
-    impl_->fd = -1;
+    impl_->fd = kSimInvalidSocket;
     return;
   }
   if (::listen(impl_->fd, 16) != 0) {
     LOG_ERR("WEB", "[SIM] WebServer listen failed: %s", strerror(errno));
     simCloseSocket(impl_->fd);
-    impl_->fd = -1;
+    impl_->fd = kSimInvalidSocket;
     return;
   }
 
   impl_->active = true;
   impl_->worker = std::thread([this] {
     while (impl_->active) {
-      const int client = ::accept(impl_->fd, nullptr, nullptr);
-      if (client < 0) {
+      const SimSocket client = ::accept(impl_->fd, nullptr, nullptr);
+      if (!simSocketValid(client)) {
         if (impl_->active)
           LOG_ERR("WEB", "[SIM] WebServer accept failed: %s", strerror(errno));
         continue;
@@ -606,7 +606,7 @@ void WebServer::handleClient() {
     impl_->queue.pop_front();
   }
 
-  const int client = request.client;
+  const SimSocket client = request.client;
   const size_t bodyLength = request.contentLength;
   std::string &body = request.body;
   const size_t queryStart = request.target.find('?');
@@ -615,8 +615,8 @@ void WebServer::handleClient() {
   clearArguments();
   impl_->resetRequest();
   impl_->currentClient = client;
-  const int handlerFd = simDupSocket(client);
-  if (handlerFd < 0) {
+  const SimSocket handlerFd = simDupSocket(client);
+  if (!simSocketValid(handlerFd)) {
     // Without the handler's copy its response would be lost: answer here.
     LOG_ERR("WEB", "[SIM] Cannot duplicate the client socket");
     sendSimpleResponse(client, 500, "Internal Server Error");
@@ -799,10 +799,10 @@ void WebServer::collectHeaders(const char **headers, size_t count) {
 
 void WebServer::stop() {
   impl_->active = false;
-  if (impl_->fd >= 0) {
+  if (simSocketValid(impl_->fd)) {
     ::shutdown(impl_->fd, SHUT_RDWR);
     simCloseSocket(impl_->fd);
-    impl_->fd = -1;
+    impl_->fd = kSimInvalidSocket;
   }
   if (impl_->worker.joinable())
     impl_->worker.join();

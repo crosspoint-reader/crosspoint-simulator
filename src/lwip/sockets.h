@@ -1,5 +1,7 @@
 #pragma once
 
+#include "SimSocketHandle.h"
+
 #ifndef _WIN32
 
 #include <arpa/inet.h>
@@ -9,9 +11,9 @@
 
 // The simulator's own socket code closes descriptors through this name so the
 // native Windows build can map it to closesocket().
-inline int simCloseSocket(int fd) { return ::close(fd); }
+inline int simCloseSocket(SimSocket fd) { return ::close(fd); }
 // A second descriptor for the same connection (see the Windows version).
-inline int simDupSocket(int fd) { return ::dup(fd); }
+inline SimSocket simDupSocket(SimSocket fd) { return ::dup(fd); }
 
 #else  // Native Windows (MSYS2 UCRT64): lwip's descriptor-style sockets on Winsock.
 
@@ -46,6 +48,9 @@ inline int simDupSocket(int fd) { return ::dup(fd); }
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+
+static_assert(std::is_same_v<SimSocket, SOCKET>, "SimSocket must be Winsock SOCKET");
 
 // Winsock needs WSAStartup() before the first socket(); an inline variable
 // runs it once per program, before main().
@@ -54,20 +59,19 @@ inline const bool simWinsockStarted = [] {
   return WSAStartup(MAKEWORD(2, 2), &data) == 0;
 }();
 
-inline int simCloseSocket(int fd) { return ::closesocket(static_cast<SOCKET>(fd)); }
+inline int simCloseSocket(SimSocket fd) { return ::closesocket(fd); }
 
 // dup() works on C runtime file descriptors only; a Winsock socket is not one,
 // so dup() of it fails and a response written through the copy is lost.
 // Winsock duplicates a socket through its protocol info instead. A socket made
 // by socket()/accept() must be duplicated with WSA_FLAG_OVERLAPPED, or its
 // send/receive timeouts never take effect (a blocked call never times out).
-inline int simDupSocket(int fd) {
+inline SimSocket simDupSocket(SimSocket fd) {
   WSAPROTOCOL_INFOW info;
-  if (WSADuplicateSocketW(static_cast<SOCKET>(fd), GetCurrentProcessId(), &info) != 0)
-    return -1;
-  const SOCKET copy = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
-                                 WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
-  return copy == INVALID_SOCKET ? -1 : static_cast<int>(copy);
+  if (WSADuplicateSocketW(fd, GetCurrentProcessId(), &info) != 0)
+    return kSimInvalidSocket;
+  return WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
+                    WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 }
 
 // shutdown() directions: Winsock names them SD_*.
@@ -84,29 +88,29 @@ inline int simDupSocket(int fd) {
 // lwip/POSIX callers pass byte pointers and size_t lengths; Winsock takes
 // char pointers and int lengths. These overloads are exact matches for those
 // calls, so they win over the Winsock declarations.
-inline ssize_t send(int fd, const char *data, size_t len, int flags) {
-  return ::send(static_cast<SOCKET>(fd), data, static_cast<int>(len), flags);
+inline ssize_t send(SOCKET fd, const char *data, size_t len, int flags) {
+  return ::send(fd, data, static_cast<int>(len), flags);
 }
-inline ssize_t send(int fd, const uint8_t *data, size_t len, int flags) {
-  return ::send(static_cast<SOCKET>(fd), reinterpret_cast<const char *>(data), static_cast<int>(len), flags);
+inline ssize_t send(SOCKET fd, const uint8_t *data, size_t len, int flags) {
+  return ::send(fd, reinterpret_cast<const char *>(data), static_cast<int>(len), flags);
 }
-inline ssize_t recv(int fd, char *data, size_t len, int flags) {
-  return ::recv(static_cast<SOCKET>(fd), data, static_cast<int>(len), flags);
+inline ssize_t recv(SOCKET fd, char *data, size_t len, int flags) {
+  return ::recv(fd, data, static_cast<int>(len), flags);
 }
-inline ssize_t recv(int fd, uint8_t *data, size_t len, int flags) {
-  return ::recv(static_cast<SOCKET>(fd), reinterpret_cast<char *>(data), static_cast<int>(len), flags);
+inline ssize_t recv(SOCKET fd, uint8_t *data, size_t len, int flags) {
+  return ::recv(fd, reinterpret_cast<char *>(data), static_cast<int>(len), flags);
 }
 
 // Winsock takes SO_RCVTIMEO / SO_SNDTIMEO as a DWORD of milliseconds, POSIX
 // as a timeval; every other option keeps its bytes.
-inline int setsockopt(int fd, int level, int name, const void *value, size_t len) {
+inline int setsockopt(SOCKET fd, int level, int name, const void *value, size_t len) {
   if (level == SOL_SOCKET && (name == SO_RCVTIMEO || name == SO_SNDTIMEO) && len == sizeof(timeval)) {
     const auto *tv = static_cast<const timeval *>(value);
     const DWORD ms = static_cast<DWORD>(tv->tv_sec * 1000 + tv->tv_usec / 1000);
-    return ::setsockopt(static_cast<SOCKET>(fd), level, name, reinterpret_cast<const char *>(&ms),
+    return ::setsockopt(fd, level, name, reinterpret_cast<const char *>(&ms),
                         static_cast<int>(sizeof(ms)));
   }
-  return ::setsockopt(static_cast<SOCKET>(fd), level, name, static_cast<const char *>(value), static_cast<int>(len));
+  return ::setsockopt(fd, level, name, static_cast<const char *>(value), static_cast<int>(len));
 }
 
 // The firmware makes its UDP discovery socket non-blocking with fcntl(), as
@@ -120,11 +124,11 @@ inline int setsockopt(int fd, int level, int name, const void *value, size_t len
 #ifndef O_NONBLOCK
 #define O_NONBLOCK 0x4000
 #endif
-inline int fcntl(int fd, int cmd, int arg = 0) {
+inline int fcntl(SOCKET fd, int cmd, int arg = 0) {
   if (cmd == F_GETFL) return 0;
   if (cmd != F_SETFL) return -1;
   u_long nonBlocking = (arg & O_NONBLOCK) ? 1 : 0;
-  return ::ioctlsocket(static_cast<SOCKET>(fd), FIONBIO, &nonBlocking) == 0 ? 0 : -1;
+  return ::ioctlsocket(fd, FIONBIO, &nonBlocking) == 0 ? 0 : -1;
 }
 
 #endif  // _WIN32

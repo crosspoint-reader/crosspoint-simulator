@@ -48,7 +48,7 @@ std::string trim(std::string value) {
   return value;
 }
 
-bool recvAll(int fd, void *data, size_t len) {
+bool recvAll(SimSocket fd, void *data, size_t len) {
   auto *ptr = static_cast<uint8_t *>(data);
   while (len > 0) {
     const ssize_t got = ::recv(fd, ptr, len, 0);
@@ -60,7 +60,7 @@ bool recvAll(int fd, void *data, size_t len) {
   return true;
 }
 
-bool sendAll(int fd, const void *data, size_t len) {
+bool sendAll(SimSocket fd, const void *data, size_t len) {
   const auto *ptr = static_cast<const uint8_t *>(data);
 #ifdef MSG_NOSIGNAL
   constexpr int sendFlags = MSG_NOSIGNAL;
@@ -77,7 +77,7 @@ bool sendAll(int fd, const void *data, size_t len) {
   return true;
 }
 
-void setSocketTimeouts(int fd) {
+void setSocketTimeouts(SimSocket fd) {
   timeval timeout{};
   timeout.tv_sec = 5;
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -185,7 +185,7 @@ std::string websocketAcceptValue(const std::string &key) {
   return base64Encode(digest.data(), digest.size());
 }
 
-bool sendWsTextFrame(int fd, const std::string &message) {
+bool sendWsTextFrame(SimSocket fd, const std::string &message) {
   std::vector<uint8_t> frame;
   frame.reserve(message.size() + 10);
   frame.push_back(0x81);
@@ -204,7 +204,7 @@ bool sendWsTextFrame(int fd, const std::string &message) {
   return sendAll(fd, frame.data(), frame.size());
 }
 
-bool sendWsPongFrame(int fd, const std::vector<uint8_t> &payload) {
+bool sendWsPongFrame(SimSocket fd, const std::vector<uint8_t> &payload) {
   std::vector<uint8_t> frame;
   frame.reserve(payload.size() + 10);
   frame.push_back(0x8a);
@@ -222,7 +222,7 @@ struct WsFrame {
   std::vector<uint8_t> payload;
 };
 
-bool readWsFrame(int fd, WsFrame &frame) {
+bool readWsFrame(SimSocket fd, WsFrame &frame) {
   uint8_t header[2] = {};
   if (!recvAll(fd, header, sizeof(header)))
     return false;
@@ -272,16 +272,16 @@ struct WebSocketsServer::Impl {
   };
 
   int port;
-  int fd = -1;
+  SimSocket fd = kSimInvalidSocket;
   std::atomic<bool> active{false};
   std::thread acceptThread;
   std::mutex clientsMutex;
   std::mutex clientThreadsMutex;
   std::mutex eventsMutex;
-  std::map<uint8_t, int> clients;
+  std::map<uint8_t, SimSocket> clients;
   std::vector<std::thread> clientThreads;
   std::vector<Event> pendingEvents;
-  int addClient(int clientFd) {
+  int addClient(SimSocket clientFd) {
     std::lock_guard<std::mutex> lock(clientsMutex);
     for (int candidate = 0; candidate < WEBSOCKETS_SERVER_CLIENT_MAX; ++candidate) {
       if (clients.find(candidate) == clients.end()) {
@@ -297,19 +297,19 @@ struct WebSocketsServer::Impl {
     clients.erase(num);
   }
 
-  std::vector<int> clientFds() {
+  std::vector<SimSocket> clientFds() {
     std::lock_guard<std::mutex> lock(clientsMutex);
-    std::vector<int> out;
+    std::vector<SimSocket> out;
     out.reserve(clients.size());
     for (const auto &client : clients)
       out.push_back(client.second);
     return out;
   }
 
-  int clientFd(uint8_t num) {
+  SimSocket clientFd(uint8_t num) {
     std::lock_guard<std::mutex> lock(clientsMutex);
     const auto it = clients.find(num);
-    return it == clients.end() ? -1 : it->second;
+    return it == clients.end() ? kSimInvalidSocket : it->second;
   }
 
   void pushEvent(Event event) {
@@ -335,7 +335,7 @@ void WebSocketsServer::begin() {
     return;
 
   impl_->fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (impl_->fd < 0) {
+  if (!simSocketValid(impl_->fd)) {
     LOG_ERR("WS", "[SIM] WebSocket socket failed: %s", strerror(errno));
     return;
   }
@@ -352,21 +352,21 @@ void WebSocketsServer::begin() {
     LOG_ERR("WS", "[SIM] WebSocket bind 127.0.0.1:%d failed: %s", impl_->port,
             strerror(errno));
     simCloseSocket(impl_->fd);
-    impl_->fd = -1;
+    impl_->fd = kSimInvalidSocket;
     return;
   }
   if (::listen(impl_->fd, 8) != 0) {
     LOG_ERR("WS", "[SIM] WebSocket listen failed: %s", strerror(errno));
     simCloseSocket(impl_->fd);
-    impl_->fd = -1;
+    impl_->fd = kSimInvalidSocket;
     return;
   }
 
   impl_->active = true;
   impl_->acceptThread = std::thread([this] {
     while (impl_->active) {
-      const int client = ::accept(impl_->fd, nullptr, nullptr);
-      if (client < 0) {
+      const SimSocket client = ::accept(impl_->fd, nullptr, nullptr);
+      if (!simSocketValid(client)) {
         if (impl_->active)
           LOG_ERR("WS", "[SIM] WebSocket accept failed: %s", strerror(errno));
         continue;
@@ -475,7 +475,7 @@ void WebSocketsServer::broadcastTXT(const String &txt) {
 
 void WebSocketsServer::broadcastTXT(const char *txt) {
   const std::string message = txt ? txt : "";
-  for (const int fd : impl_->clientFds())
+  for (const SimSocket fd : impl_->clientFds())
     sendWsTextFrame(fd, message);
 }
 
@@ -484,13 +484,13 @@ void WebSocketsServer::sendTXT(uint8_t num, const String &txt) {
 }
 
 void WebSocketsServer::sendTXT(uint8_t num, const char *txt) {
-  const int fd = impl_->clientFd(num);
-  if (fd >= 0)
+  const SimSocket fd = impl_->clientFd(num);
+  if (simSocketValid(fd))
     sendWsTextFrame(fd, txt ? txt : "");
 }
 
 bool WebSocketsServer::clientIsConnected(uint8_t num) {
-  return impl_->clientFd(num) >= 0;
+  return simSocketValid(impl_->clientFd(num));
 }
 
 void WebSocketsServer::disconnect(uint8_t num) {
@@ -502,13 +502,13 @@ void WebSocketsServer::disconnect(uint8_t num) {
 
 void WebSocketsServer::close() {
   impl_->active = false;
-  if (impl_->fd >= 0) {
+  if (simSocketValid(impl_->fd)) {
     ::shutdown(impl_->fd, SHUT_RDWR);
     simCloseSocket(impl_->fd);
-    impl_->fd = -1;
+    impl_->fd = kSimInvalidSocket;
   }
 
-  for (const int fd : impl_->clientFds())
+  for (const SimSocket fd : impl_->clientFds())
     ::shutdown(fd, SHUT_RDWR);
   {
     std::lock_guard<std::mutex> lock(impl_->clientsMutex);
