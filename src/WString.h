@@ -26,6 +26,10 @@ public:
     for (char &c : s)
       c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   }
+  void toUpperCase() {
+    for (char &c : s)
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  }
 
   String &operator=(const char *str) {
     s = str ? str : "";

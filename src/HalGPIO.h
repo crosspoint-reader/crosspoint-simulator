@@ -95,6 +95,13 @@ public:
                 float &nyEnd) const;
   bool wasPinch(float &scale) const { (void)scale; return false; }
   bool wasTouchActivity() const;
+  // Serial CMD:TAP hook. Host serial has no input; use the input script's TAP.
+  bool injectTap(float nx, float ny, unsigned long holdMs) {
+    (void)nx;
+    (void)ny;
+    (void)holdMs;
+    return false;
+  }
   void setSharedConfirmPowerShortPressEmitsPower(bool enabled);
   bool consumeSimulatorSleepRequest();
 
