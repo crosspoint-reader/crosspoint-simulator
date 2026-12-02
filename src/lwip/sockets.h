@@ -9,11 +9,24 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstring>
+
 // The simulator's own socket code closes descriptors through this name so the
 // native Windows build can map it to closesocket().
 inline int simCloseSocket(SimSocket fd) { return ::close(fd); }
 // A second descriptor for the same connection (see the Windows version).
 inline SimSocket simDupSocket(SimSocket fd) { return ::dup(fd); }
+// A listening socket's options: a restart may bind a port whose old
+// connections are still in TIME_WAIT.
+inline void simPrepareListener(SimSocket fd) {
+  int yes = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+}
+// Handles stay in this process on Windows (see there); nothing to do here.
+inline void simSocketNoInherit(SimSocket) {}
+// The last socket call's error as text.
+inline const char *simSocketError() { return std::strerror(errno); }
 
 #else  // Native Windows (MSYS2 UCRT64): lwip's descriptor-style sockets on Winsock.
 
@@ -48,6 +61,7 @@ inline SimSocket simDupSocket(SimSocket fd) { return ::dup(fd); }
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <type_traits>
 
 static_assert(std::is_same_v<SimSocket, SOCKET>, "SimSocket must be Winsock SOCKET");
@@ -72,6 +86,38 @@ inline SimSocket simDupSocket(SimSocket fd) {
     return kSimInvalidSocket;
   return WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
                     WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+}
+
+// socket() and accept() return inheritable handles, and the woken instance is
+// started with handle inheritance (CreateProcessW): an inherited copy of a
+// listener would keep its port bound against the new instance.
+inline void simSocketNoInherit(SimSocket fd) {
+  SetHandleInformation(reinterpret_cast<HANDLE>(fd), HANDLE_FLAG_INHERIT, 0);
+}
+
+// Winsock's SO_REUSEADDR lets a second socket bind a port that is already
+// listening and take its connections; SO_EXCLUSIVEADDRUSE refuses that, so a
+// second simulator on the same ports fails to bind instead of sharing them.
+inline void simPrepareListener(SimSocket fd) {
+  BOOL yes = TRUE;
+  ::setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char *>(&yes),
+               static_cast<int>(sizeof(yes)));
+  simSocketNoInherit(fd);
+}
+
+// Winsock reports errors through WSAGetLastError(), not errno.
+inline const char *simSocketError() {
+  const int code = WSAGetLastError();
+  thread_local char text[256];
+  DWORD length = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+                                static_cast<DWORD>(code), 0, text, sizeof(text), nullptr);
+  while (length > 0 && (text[length - 1] == '\r' || text[length - 1] == '\n' || text[length - 1] == ' '))
+    --length;
+  if (length > 0)
+    std::snprintf(text + length, sizeof(text) - length, " (WSA error %d)", code);
+  else
+    std::snprintf(text, sizeof(text), "WSA error %d", code);
+  return text;
 }
 
 // shutdown() directions: Winsock names them SD_*.

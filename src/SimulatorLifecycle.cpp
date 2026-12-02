@@ -101,23 +101,35 @@ WakeReason consumeWakeReason() {
                             sizeof(limits));
     AssignProcessToJobObject(job, GetCurrentProcess());
   }
-  // The program by its own path; the command line keeps the arguments.
-  wchar_t program[MAX_PATH];
-  const DWORD programLength = GetModuleFileNameW(nullptr, program, MAX_PATH);
-  std::wstring commandLine = GetCommandLineW();
-  STARTUPINFOW startup{};
-  startup.cb = sizeof(startup);
-  PROCESS_INFORMATION child{};
-  if (programLength > 0 && programLength < MAX_PATH &&
-      CreateProcessW(program, commandLine.data(), nullptr, nullptr, TRUE, 0,
-                     nullptr, nullptr, &startup, &child)) {
-    WaitForSingleObject(child.hProcess, INFINITE);
-    DWORD status = 1;
-    GetExitCodeProcess(child.hProcess, &status);
-    _exit(static_cast<int>(status));
+  // The program by its own path, however long: GetModuleFileNameW fills the
+  // whole buffer when the path does not fit, so the buffer grows until it does.
+  // The command line keeps the arguments.
+  std::wstring program(MAX_PATH, L'\0');
+  DWORD programLength = 0;
+  while ((programLength = GetModuleFileNameW(nullptr, program.data(),
+                                             static_cast<DWORD>(program.size()))) ==
+             program.size() &&
+         program.size() < 65536)
+    program.resize(program.size() * 2);
+  if (programLength == 0 || programLength >= program.size()) {
+    std::fprintf(stderr, "SimulatorLifecycle: GetModuleFileNameW failed (%lu)\n",
+                 GetLastError());
+  } else {
+    program.resize(programLength);
+    std::wstring commandLine = GetCommandLineW();
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (CreateProcessW(program.c_str(), commandLine.data(), nullptr, nullptr, TRUE,
+                       0, nullptr, nullptr, &startup, &child)) {
+      WaitForSingleObject(child.hProcess, INFINITE);
+      DWORD status = 1;
+      GetExitCodeProcess(child.hProcess, &status);
+      _exit(static_cast<int>(status));
+    }
+    std::fprintf(stderr, "SimulatorLifecycle: CreateProcessW failed (%lu)\n",
+                 GetLastError());
   }
-  std::fprintf(stderr, "SimulatorLifecycle: CreateProcessW failed (%lu)\n",
-               GetLastError());
 #else
   execvp(gArgv[0], gArgv);
   std::perror("execvp");

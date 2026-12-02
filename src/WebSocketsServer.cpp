@@ -336,12 +336,11 @@ void WebSocketsServer::begin() {
 
   impl_->fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (!simSocketValid(impl_->fd)) {
-    LOG_ERR("WS", "[SIM] WebSocket socket failed: %s", strerror(errno));
+    LOG_ERR("WS", "[SIM] WebSocket socket failed: %s", simSocketError());
     return;
   }
 
-  int yes = 1;
-  setsockopt(impl_->fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  simPrepareListener(impl_->fd);
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -350,13 +349,13 @@ void WebSocketsServer::begin() {
   if (::bind(impl_->fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) !=
       0) {
     LOG_ERR("WS", "[SIM] WebSocket bind 127.0.0.1:%d failed: %s", impl_->port,
-            strerror(errno));
+            simSocketError());
     simCloseSocket(impl_->fd);
     impl_->fd = kSimInvalidSocket;
     return;
   }
   if (::listen(impl_->fd, 8) != 0) {
-    LOG_ERR("WS", "[SIM] WebSocket listen failed: %s", strerror(errno));
+    LOG_ERR("WS", "[SIM] WebSocket listen failed: %s", simSocketError());
     simCloseSocket(impl_->fd);
     impl_->fd = kSimInvalidSocket;
     return;
@@ -368,9 +367,10 @@ void WebSocketsServer::begin() {
       const SimSocket client = ::accept(impl_->fd, nullptr, nullptr);
       if (!simSocketValid(client)) {
         if (impl_->active)
-          LOG_ERR("WS", "[SIM] WebSocket accept failed: %s", strerror(errno));
+          LOG_ERR("WS", "[SIM] WebSocket accept failed: %s", simSocketError());
         continue;
       }
+      simSocketNoInherit(client);
       setSocketTimeouts(client);
 
       std::lock_guard<std::mutex> lock(impl_->clientThreadsMutex);

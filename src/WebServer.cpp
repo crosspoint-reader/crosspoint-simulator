@@ -542,12 +542,11 @@ void WebServer::begin() {
 
   impl_->fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (!simSocketValid(impl_->fd)) {
-    LOG_ERR("WEB", "[SIM] WebServer socket failed: %s", strerror(errno));
+    LOG_ERR("WEB", "[SIM] WebServer socket failed: %s", simSocketError());
     return;
   }
 
-  int yes = 1;
-  setsockopt(impl_->fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  simPrepareListener(impl_->fd);
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -556,13 +555,13 @@ void WebServer::begin() {
   if (::bind(impl_->fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) !=
       0) {
     LOG_ERR("WEB", "[SIM] WebServer bind 127.0.0.1:%d failed: %s", impl_->port,
-            strerror(errno));
+            simSocketError());
     simCloseSocket(impl_->fd);
     impl_->fd = kSimInvalidSocket;
     return;
   }
   if (::listen(impl_->fd, 16) != 0) {
-    LOG_ERR("WEB", "[SIM] WebServer listen failed: %s", strerror(errno));
+    LOG_ERR("WEB", "[SIM] WebServer listen failed: %s", simSocketError());
     simCloseSocket(impl_->fd);
     impl_->fd = kSimInvalidSocket;
     return;
@@ -574,9 +573,10 @@ void WebServer::begin() {
       const SimSocket client = ::accept(impl_->fd, nullptr, nullptr);
       if (!simSocketValid(client)) {
         if (impl_->active)
-          LOG_ERR("WEB", "[SIM] WebServer accept failed: %s", strerror(errno));
+          LOG_ERR("WEB", "[SIM] WebServer accept failed: %s", simSocketError());
         continue;
       }
+      simSocketNoInherit(client);
       setSocketTimeouts(client);
 
       PendingRequest request;
