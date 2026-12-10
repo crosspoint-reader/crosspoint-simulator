@@ -11,16 +11,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <regex>
 #include <string>
 #include <vector>
 
 #include "HalDisplay.h"
+#include "SimLog.h"
 #include "SimulatorLifecycle.h"
 
 // Defined in HalDisplay.cpp — set here so all SDL event polling lives in one
 // place.
 extern std::atomic<bool> quitRequested;
 extern GfxRenderer renderer;
+// Defined in HalDisplay.cpp: saves the next presented frame to `path`.
+void scheduleSimulatorScreenshot(const std::string &path);
 
 // Keyboard mapping:
 //   BTN_BACK    (0) → Escape
@@ -106,7 +110,9 @@ enum class SyntheticAction {
   SwitchOn,
   SwitchOff,
   Sleep,
-  Quit
+  Quit,
+  Wait,
+  Screenshot
 };
 
 struct SyntheticEvent {
@@ -116,17 +122,47 @@ struct SyntheticEvent {
   float logicalNx = 0.0f;
   float logicalNy = 0.0f;
   bool handled = false;
+  // Each WAIT starts a new segment; atMs counts from the segment start.
+  size_t segment = 0;
+  std::string text{}; // WAIT pattern or SHOT path
+  std::regex pattern{};
+  unsigned long waitingSinceMs = 0;
+  unsigned long swipeDurationMs = 0;
+  float swipeEndNx = 0.0f;
+  float swipeEndNy = 0.0f;
 };
 
 std::vector<SyntheticEvent> syntheticEvents;
+// The event list stays in place once initialized.
+const SyntheticEvent *activeSwipe = nullptr;
 bool syntheticEventsInitialized = false;
+// millis() when each script segment started; segment 0 starts at boot.
+std::vector<long> segmentStartMs;
+// Start of the last scripted input, so WAIT also sees lines it caused.
+unsigned long lastInputMs = 0;
+unsigned long waitTimeoutMs = 30000;
 
 float clamp01(float value) { return std::max(0.0f, std::min(1.0f, value)); }
 
+bool isPortraitOrientation() {
+  const auto o = renderer.getOrientation();
+  return o == GfxRenderer::Portrait || o == GfxRenderer::PortraitInverted;
+}
+
+int orientedPanelWidth() {
+  return isPortraitOrientation() ? HalDisplay::DISPLAY_HEIGHT
+                                 : HalDisplay::DISPLAY_WIDTH;
+}
+
+int orientedPanelHeight() {
+  return isPortraitOrientation() ? HalDisplay::DISPLAY_WIDTH
+                                 : HalDisplay::DISPLAY_HEIGHT;
+}
+
 void logicalToPanelNormalized(float logicalNx, float logicalNy, float &panelNx,
                               float &panelNy) {
-  const int logicalWidth = renderer.getScreenWidth();
-  const int logicalHeight = renderer.getScreenHeight();
+  const int logicalWidth = orientedPanelWidth();
+  const int logicalHeight = orientedPanelHeight();
   const int lx = static_cast<int>(clamp01(logicalNx) *
                                   static_cast<float>(logicalWidth - 1));
   const int ly = static_cast<int>(clamp01(logicalNy) *
@@ -175,6 +211,7 @@ void updateTouchMovement(float panelNx, float panelNy) {
 void beginTouch(float logicalNx, float logicalNy) {
   if (!BoardConfig::hasTouch())
     return;
+  activeSwipe = nullptr;
   float panelNx = 0.0f;
   float panelNy = 0.0f;
   logicalToPanelNormalized(logicalNx, logicalNy, panelNx, panelNy);
@@ -202,6 +239,7 @@ void moveTouch(float logicalNx, float logicalNy) {
 }
 
 void endTouch(float logicalNx, float logicalNy) {
+  activeSwipe = nullptr;
   if (!touchState.down)
     return;
   moveTouch(logicalNx, logicalNy);
@@ -272,8 +310,8 @@ bool parseTouchSpec(const std::string &detail, float &x1, float &y1, float &x2,
       return value;
     return clamp01(value / static_cast<float>(std::max(1, extent - 1)));
   };
-  const int logicalWidth = renderer.getScreenWidth();
-  const int logicalHeight = renderer.getScreenHeight();
+  const int logicalWidth = orientedPanelWidth();
+  const int logicalHeight = orientedPanelHeight();
   x1 = normalize(x1, logicalWidth);
   y1 = normalize(y1, logicalHeight);
   x2 = normalize(x2, logicalWidth);
@@ -300,7 +338,7 @@ bool buttonAvailable(int button) {
   if (BoardConfig::isEegoA4())
     return button == HalGPIO::BTN_POWER || button == HalGPIO::BTN_UP ||
            button == HalGPIO::BTN_DOWN;
-  if (!BoardConfig::isMetalioEInk4())
+  if (!BoardConfig::isMetalioEInk4() && !BoardConfig::isMetalioEInk4Plus())
     return true;
   // BOOT/POWER and the expander/cover page keys are the only button inputs.
   return button == HalGPIO::BTN_CONFIRM || button == HalGPIO::BTN_POWER ||
@@ -308,7 +346,8 @@ bool buttonAvailable(int button) {
 }
 
 void beginCoverButton(int button) {
-  if (!BoardConfig::isMetalioEInk4() || coverButtonDown[button])
+  if ((!BoardConfig::isMetalioEInk4() && !BoardConfig::isMetalioEInk4Plus()) ||
+      coverButtonDown[button])
     return;
   coverButtonDown[button] = true;
   capacitivePagePressedThisFrame = true;
@@ -362,12 +401,17 @@ void initializeSyntheticEvents() {
   if (!script || script[0] == '\0')
     return;
 
+  if (const char *timeout = std::getenv("CROSSPOINT_SIM_WAIT_TIMEOUT_MS"))
+    waitTimeoutMs = std::strtoul(timeout, nullptr, 10);
+
   const std::string spec(script);
+  size_t segment = 0;
   size_t start = 0;
   while (start < spec.size()) {
     const size_t end = spec.find(';', start);
     const std::string item = spec.substr(
         start, end == std::string::npos ? std::string::npos : end - start);
+    const size_t firstEvent = syntheticEvents.size();
     const size_t firstColon = item.find(':');
     const size_t secondColon = firstColon == std::string::npos
                                    ? std::string::npos
@@ -385,6 +429,22 @@ void initializeSyntheticEvents() {
                                              : SyntheticAction::SwitchOff});
       } else if (key == "QUIT") {
         syntheticEvents.push_back({atMs, SyntheticAction::Quit});
+      } else if ((key == "WAIT" || key == "SHOT") &&
+                 secondColon != std::string::npos) {
+        SyntheticEvent event{atMs, key == "WAIT" ? SyntheticAction::Wait
+                                                 : SyntheticAction::Screenshot};
+        event.text = item.substr(secondColon + 1);
+        if (key == "WAIT") {
+          try {
+            event.pattern = std::regex(event.text);
+          } catch (const std::regex_error &e) {
+            std::fprintf(stderr, "[SIM] Bad WAIT pattern \"%s\": %s\n",
+                         event.text.c_str(), e.what());
+            SimulatorLifecycle::setExitCode(2);
+            quitRequested.store(true);
+          }
+        }
+        syntheticEvents.push_back(std::move(event));
       } else if (key == "S" || key == "SLEEP") {
         syntheticEvents.push_back({atMs, SyntheticAction::Sleep});
       } else if (key == "PREV" || key == "NEXT") {
@@ -415,8 +475,14 @@ void initializeSyntheticEvents() {
         const bool swipe = key == "SWIPE";
         if (parseTouchSpec(item.substr(secondColon + 1), x1, y1, x2, y2,
                            duration, swipe)) {
-          syntheticEvents.push_back(
-              {atMs, SyntheticAction::TouchDown, -1, x1, y1});
+          SyntheticEvent touchDown{atMs, SyntheticAction::TouchDown, -1, x1,
+                                   y1};
+          if (swipe) {
+            touchDown.swipeDurationMs = duration;
+            touchDown.swipeEndNx = x2;
+            touchDown.swipeEndNy = y2;
+          }
+          syntheticEvents.push_back(std::move(touchDown));
           syntheticEvents.push_back(
               {atMs + duration, SyntheticAction::TouchUp, -1, x2, y2});
         }
@@ -435,24 +501,72 @@ void initializeSyntheticEvents() {
       }
     }
 
+    for (size_t i = firstEvent; i < syntheticEvents.size(); ++i) {
+      syntheticEvents[i].segment = segment;
+      if (syntheticEvents[i].action == SyntheticAction::Wait)
+        ++segment;
+    }
+
     if (end == std::string::npos)
       break;
     start = end + 1;
   }
 
-  std::sort(syntheticEvents.begin(), syntheticEvents.end(),
-            [](const SyntheticEvent &a, const SyntheticEvent &b) {
-              return a.atMs < b.atMs;
-            });
+  segmentStartMs.assign(segment + 1, -1);
+  segmentStartMs[0] = 0;
+  std::stable_sort(syntheticEvents.begin(), syntheticEvents.end(),
+                   [](const SyntheticEvent &a, const SyntheticEvent &b) {
+                     return a.segment != b.segment ? a.segment < b.segment
+                                                   : a.atMs < b.atMs;
+                   });
+}
+
+// True once a WAIT's pattern is seen; times out the run after waitTimeoutMs.
+bool waitFinished(SyntheticEvent &event, unsigned long now) {
+  std::string line;
+  if (sim_log::findSince(lastInputMs, event.pattern, &line)) {
+    std::fprintf(stderr, "[SIM] WAIT matched: %s\n", line.c_str());
+    segmentStartMs[event.segment + 1] = static_cast<long>(now);
+    return true;
+  }
+  if (event.waitingSinceMs == 0) {
+    event.waitingSinceMs = now;
+  } else if (now - event.waitingSinceMs > waitTimeoutMs) {
+    std::fprintf(stderr, "[SIM] WAIT timed out after %lu ms: %s\n",
+                 waitTimeoutMs, event.text.c_str());
+    SimulatorLifecycle::setExitCode(1);
+    quitRequested.store(true);
+    return true;
+  }
+  return false;
 }
 
 void processSyntheticEvents() {
   initializeSyntheticEvents();
   const unsigned long now = millis();
   for (auto &event : syntheticEvents) {
-    if (event.handled || event.atMs > now)
+    const long segmentStart = segmentStartMs[event.segment];
+    if (event.handled || segmentStart < 0 ||
+        static_cast<unsigned long>(segmentStart) + event.atMs > now)
       continue;
+    if (event.action == SyntheticAction::Wait) {
+      event.handled = waitFinished(event, now);
+      continue;
+    }
     event.handled = true;
+    switch (event.action) {
+    case SyntheticAction::KeyDown:
+    case SyntheticAction::CoverDown:
+    case SyntheticAction::TouchDown:
+    case SyntheticAction::HomeDown:
+    case SyntheticAction::SwitchOn:
+    case SyntheticAction::SwitchOff:
+    case SyntheticAction::Sleep:
+      lastInputMs = now;
+      break;
+    default:
+      break;
+    }
     switch (event.action) {
     case SyntheticAction::KeyDown:
       if (!buttonAvailable(event.button))
@@ -481,6 +595,8 @@ void processSyntheticEvents() {
       break;
     case SyntheticAction::TouchDown:
       beginTouch(event.logicalNx, event.logicalNy);
+      if (touchState.down && event.swipeDurationMs > 0)
+        activeSwipe = &event;
       break;
     case SyntheticAction::TouchUp:
       endTouch(event.logicalNx, event.logicalNy);
@@ -503,7 +619,21 @@ void processSyntheticEvents() {
     case SyntheticAction::Quit:
       quitRequested.store(true);
       break;
+    case SyntheticAction::Screenshot:
+      scheduleSimulatorScreenshot(event.text);
+      break;
+    case SyntheticAction::Wait:
+      break;
     }
+  }
+  if (activeSwipe) {
+    const auto &swipe = *activeSwipe;
+    const auto startedAt =
+        static_cast<unsigned long>(segmentStartMs[swipe.segment]) + swipe.atMs;
+    const float progress = static_cast<float>(now - startedAt) /
+                           static_cast<float>(swipe.swipeDurationMs);
+    moveTouch(std::lerp(swipe.logicalNx, swipe.swipeEndNx, progress),
+              std::lerp(swipe.logicalNy, swipe.swipeEndNy, progress));
   }
 }
 
@@ -518,6 +648,7 @@ static void clearButtonState() {
     coverButtonDown[i] = false;
   }
   touchState = {};
+  activeSwipe = nullptr;
   homeKeyDown = false;
   homeKeyPressedThisFrame = false;
   homeKeyTappedThisFrame = false;
@@ -544,6 +675,9 @@ void HalGPIO::begin() {
 #elif defined(SIMULATOR_DEVICE_METALIO_EINK4)
   _deviceType = DeviceType::X4;
   BoardConfig::selectDevice(BoardConfig::Board::MetalioEInk4);
+#elif defined(SIMULATOR_DEVICE_METALIO_EINK4_PLUS)
+  _deviceType = DeviceType::X4;
+  BoardConfig::selectDevice(BoardConfig::Board::MetalioEInk4Plus);
 #elif defined(SIMULATOR_DEVICE_PAPERMONO)
   _deviceType = DeviceType::X4;
   BoardConfig::selectDevice(BoardConfig::Board::PaperMono);
@@ -672,27 +806,27 @@ void HalGPIO::update() {
                e.button.button == SDL_BUTTON_LEFT) {
       const float logicalNx =
           static_cast<float>(e.button.x) /
-          std::max(1, static_cast<int>(renderer.getScreenWidth()) - 1);
+          std::max(1, orientedPanelWidth() - 1);
       const float logicalNy =
           static_cast<float>(e.button.y) /
-          std::max(1, static_cast<int>(renderer.getScreenHeight()) - 1);
+          std::max(1, orientedPanelHeight() - 1);
       beginTouch(logicalNx, logicalNy);
     } else if (e.type == SDL_MOUSEMOTION && touchState.down) {
       const float logicalNx =
           static_cast<float>(e.motion.x) /
-          std::max(1, static_cast<int>(renderer.getScreenWidth()) - 1);
+          std::max(1, orientedPanelWidth() - 1);
       const float logicalNy =
           static_cast<float>(e.motion.y) /
-          std::max(1, static_cast<int>(renderer.getScreenHeight()) - 1);
+          std::max(1, orientedPanelHeight() - 1);
       moveTouch(logicalNx, logicalNy);
     } else if (e.type == SDL_MOUSEBUTTONUP &&
                e.button.button == SDL_BUTTON_LEFT) {
       const float logicalNx =
           static_cast<float>(e.button.x) /
-          std::max(1, static_cast<int>(renderer.getScreenWidth()) - 1);
+          std::max(1, orientedPanelWidth() - 1);
       const float logicalNy =
           static_cast<float>(e.button.y) /
-          std::max(1, static_cast<int>(renderer.getScreenHeight()) - 1);
+          std::max(1, orientedPanelHeight() - 1);
       endTouch(logicalNx, logicalNy);
     }
   }
@@ -816,6 +950,14 @@ bool HalGPIO::wasTouchDown(float &nx, float &ny) const {
 }
 
 bool HalGPIO::wasTouchReleased() const { return touchState.releasedThisFrame; }
+
+bool HalGPIO::wasTouchReleasedAt(float &nx, float &ny) const {
+  if (!wasTouchReleased())
+    return false;
+  nx = touchState.currentNx;
+  ny = touchState.currentNy;
+  return true;
+}
 
 bool HalGPIO::isTouchTapCandidate(float &nx, float &ny,
                                   unsigned long &heldMs) const {

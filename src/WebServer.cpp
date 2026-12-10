@@ -2,10 +2,13 @@
 
 #include "SimulatorNetworkPorts.h"
 #include <Logging.h>
-#include <arpa/inet.h>
 #include <fcntl.h>
+#include <lwip/sockets.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#endif
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -159,7 +162,7 @@ void parseArgs(const std::string &encoded,
   }
 }
 
-bool sendAll(int client, const void *data, size_t len) {
+bool sendAll(SimSocket client, const void *data, size_t len) {
   const auto *ptr = static_cast<const char *>(data);
 #ifdef MSG_NOSIGNAL
   constexpr int sendFlags = MSG_NOSIGNAL;
@@ -176,7 +179,7 @@ bool sendAll(int client, const void *data, size_t len) {
   return true;
 }
 
-void sendSimpleResponse(int client, int code, const char *message) {
+void sendSimpleResponse(SimSocket client, int code, const char *message) {
   const char *body = message ? message : "";
   std::ostringstream out;
   out << "HTTP/1.1 " << code << " " << reasonForStatus(code) << "\r\n"
@@ -187,7 +190,7 @@ void sendSimpleResponse(int client, int code, const char *message) {
   sendAll(client, out.str().data(), out.str().size());
 }
 
-void setSocketTimeouts(int client) {
+void setSocketTimeouts(SimSocket client) {
   timeval timeout{};
   timeout.tv_sec = 5;
   setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
@@ -269,7 +272,7 @@ std::vector<MultipartPart> parseMultipart(const std::string &contentType,
 
 // A request read off the socket, waiting for handleClient().
 struct PendingRequest {
-  int client = -1;
+  SimSocket client = kSimInvalidSocket;
   std::string method;
   std::string target;
   std::map<std::string, std::string> headers;
@@ -281,7 +284,7 @@ struct PendingRequest {
 
 // Reads the request line, headers and whole body. Returns false when no
 // header block arrives.
-bool readRequest(int client, PendingRequest &request) {
+bool readRequest(SimSocket client, PendingRequest &request) {
   std::string raw;
   char buffer[8192];
   while (raw.find("\r\n\r\n") == std::string::npos) {
@@ -352,7 +355,7 @@ struct WebServer::Impl {
       : port(crosspoint_simulator::mapFirmwarePort(serverPort)) {}
 
   int port;
-  int fd = -1;
+  SimSocket fd = kSimInvalidSocket;
   std::atomic<bool> active{false};
   std::thread worker;
   std::mutex queueMutex;
@@ -361,8 +364,12 @@ struct WebServer::Impl {
   std::vector<std::unique_ptr<RequestHandler>> requestHandlers;
   std::function<void()> notFoundHandler;
   std::vector<String> collectedHeaders;
+  // Run in registration order; ownedMiddlewares keeps the ones built from a
+  // function.
+  std::vector<Middleware *> middlewares;
+  std::vector<std::unique_ptr<Middleware>> ownedMiddlewares;
 
-  int currentClient = -1;
+  SimSocket currentClient = kSimInvalidSocket;
   HTTPMethod currentMethod = HTTP_GET;
   String currentUri = "/";
   std::vector<std::pair<String, String>> currentArgs;
@@ -416,7 +423,16 @@ struct WebServer::Impl {
     }
   }
 
-  void emitMultipartAbort() {
+  void emitMultipartAbort(WebServer &server) {
+    for (auto &handler : requestHandlers) {
+      if (handler->canUpload(server, currentUri)) {
+        currentUpload.status = UPLOAD_FILE_ABORTED;
+        currentUpload.currentSize = 0;
+        currentUpload.totalSize = requestContentLength;
+        currentUpload.buf = nullptr;
+        handler->upload(server, currentUri, currentUpload);
+      }
+    }
     for (const auto &route : routes) {
       if (!route.uploadHandler)
         continue;
@@ -433,8 +449,17 @@ struct WebServer::Impl {
     }
   }
 
+  bool runMiddleware(WebServer &server, size_t index,
+                     const Middleware::Callback &finalizer) {
+    if (index >= middlewares.size())
+      return finalizer();
+    return middlewares[index]->run(server, [&, index]() {
+      return runMiddleware(server, index + 1, finalizer);
+    });
+  }
+
   void resetRequest() {
-    currentClient = -1;
+    currentClient = kSimInvalidSocket;
     currentMethod = HTTP_GET;
     currentUri = "/";
     currentArgs.clear();
@@ -448,8 +473,8 @@ struct WebServer::Impl {
     currentUpload = HTTPUpload{};
   }
 
-  void emitHeaders(int code, const char *contentType, size_t bodyLen) {
-    if (headersSent || currentClient < 0)
+  void emitHeaders(WebServer &server, int code, const char *contentType, size_t bodyLen) {
+    if (headersSent || !simSocketValid(currentClient))
       return;
     std::ostringstream out;
     out << "HTTP/1.1 " << code << " " << reasonForStatus(code) << "\r\n";
@@ -468,7 +493,8 @@ struct WebServer::Impl {
       out << header.first.c_str() << ": " << header.second.c_str() << "\r\n";
     }
     out << "\r\n";
-    sendAll(currentClient, out.str().data(), out.str().size());
+    const auto headers = out.str();
+    server._currentClientWrite(headers.data(), headers.size());
     headersSent = true;
   }
 };
@@ -515,13 +541,12 @@ void WebServer::begin() {
     return;
 
   impl_->fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (impl_->fd < 0) {
-    LOG_ERR("WEB", "[SIM] WebServer socket failed: %s", strerror(errno));
+  if (!simSocketValid(impl_->fd)) {
+    LOG_ERR("WEB", "[SIM] WebServer socket failed: %s", simSocketError());
     return;
   }
 
-  int yes = 1;
-  setsockopt(impl_->fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  simPrepareListener(impl_->fd);
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -530,33 +555,34 @@ void WebServer::begin() {
   if (::bind(impl_->fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) !=
       0) {
     LOG_ERR("WEB", "[SIM] WebServer bind 127.0.0.1:%d failed: %s", impl_->port,
-            strerror(errno));
-    ::close(impl_->fd);
-    impl_->fd = -1;
+            simSocketError());
+    simCloseSocket(impl_->fd);
+    impl_->fd = kSimInvalidSocket;
     return;
   }
   if (::listen(impl_->fd, 16) != 0) {
-    LOG_ERR("WEB", "[SIM] WebServer listen failed: %s", strerror(errno));
-    ::close(impl_->fd);
-    impl_->fd = -1;
+    LOG_ERR("WEB", "[SIM] WebServer listen failed: %s", simSocketError());
+    simCloseSocket(impl_->fd);
+    impl_->fd = kSimInvalidSocket;
     return;
   }
 
   impl_->active = true;
   impl_->worker = std::thread([this] {
     while (impl_->active) {
-      const int client = ::accept(impl_->fd, nullptr, nullptr);
-      if (client < 0) {
+      const SimSocket client = ::accept(impl_->fd, nullptr, nullptr);
+      if (!simSocketValid(client)) {
         if (impl_->active)
-          LOG_ERR("WEB", "[SIM] WebServer accept failed: %s", strerror(errno));
+          LOG_ERR("WEB", "[SIM] WebServer accept failed: %s", simSocketError());
         continue;
       }
+      simSocketNoInherit(client);
       setSocketTimeouts(client);
 
       PendingRequest request;
       request.client = client;
       if (!readRequest(client, request)) {
-        ::close(client);
+        simCloseSocket(client);
         continue;
       }
       std::lock_guard<std::mutex> lock(impl_->queueMutex);
@@ -580,7 +606,7 @@ void WebServer::handleClient() {
     impl_->queue.pop_front();
   }
 
-  const int client = request.client;
+  const SimSocket client = request.client;
   const size_t bodyLength = request.contentLength;
   std::string &body = request.body;
   const size_t queryStart = request.target.find('?');
@@ -589,6 +615,16 @@ void WebServer::handleClient() {
   clearArguments();
   impl_->resetRequest();
   impl_->currentClient = client;
+  const SimSocket handlerFd = simDupSocket(client);
+  if (!simSocketValid(handlerFd)) {
+    // Without the handler's copy its response would be lost: answer here.
+    LOG_ERR("WEB", "[SIM] Cannot duplicate the client socket");
+    sendSimpleResponse(client, 500, "Internal Server Error");
+    simCloseSocket(client);
+    impl_->resetRequest();
+    return;
+  }
+  _currentClient = NetworkClient(handlerFd);
   impl_->currentMethod = methodFromString(request.method);
   impl_->currentUri = path.empty() ? "/" : path.c_str();
   impl_->requestContentLength = bodyLength;
@@ -611,7 +647,8 @@ void WebServer::handleClient() {
       impl_->emitRawEvent(*this, rawHandlers, RAW_ABORTED, nullptr, 0);
     }
     sendSimpleResponse(client, 413, "Payload Too Large");
-    ::close(client);
+    _currentClient.stop();
+    simCloseSocket(client);
     impl_->resetRequest();
     return;
   }
@@ -632,9 +669,10 @@ void WebServer::handleClient() {
     if (hasRawHandlers)
       impl_->emitRawEvent(*this, rawHandlers, RAW_ABORTED, nullptr, 0);
     if (contentType.find("multipart/form-data") != std::string::npos)
-      impl_->emitMultipartAbort();
+      impl_->emitMultipartAbort(*this);
     sendSimpleResponse(client, 400, "Incomplete request body");
-    ::close(client);
+    _currentClient.stop();
+    simCloseSocket(client);
     impl_->resetRequest();
     return;
   }
@@ -652,74 +690,87 @@ void WebServer::handleClient() {
   LOG_DBG("WEB", "[SIM] %s %s", request.method.c_str(),
           request.target.c_str());
 
-  bool handled = false;
-  for (const auto &route : impl_->routes) {
-    const bool headMatchesGet =
-        impl_->currentMethod == HTTP_HEAD && route.method == HTTP_GET;
-    if (route.uri == impl_->currentUri &&
-        (route.method == impl_->currentMethod || route.method == HTTP_ANY ||
-         headMatchesGet)) {
-      if (route.uploadHandler &&
-          contentType.find("multipart/form-data") != std::string::npos) {
-        const auto parts = parseMultipart(contentType, body);
-        for (const auto &part : parts) {
-          if (part.filename.empty()) {
-            impl_->currentArgs.emplace_back(String(part.name),
-                                            String(part.data));
-          }
-        }
-        for (const auto &part : parts) {
-          if (part.filename.empty())
-            continue;
-          impl_->currentUpload.name = part.name.c_str();
-          impl_->currentUpload.filename = part.filename.c_str();
-          impl_->currentUpload.totalSize = part.data.size();
-          impl_->currentUpload.status = UPLOAD_FILE_START;
-          impl_->currentUpload.currentSize = 0;
-          impl_->currentUpload.buf = nullptr;
-          route.uploadHandler();
-          for (size_t offset = 0; offset < part.data.size();
-               offset += UPLOAD_CHUNK_SIZE) {
-            impl_->currentUpload.status = UPLOAD_FILE_WRITE;
-            impl_->currentUpload.currentSize =
-                std::min(UPLOAD_CHUNK_SIZE, part.data.size() - offset);
-            impl_->currentUpload.buf = reinterpret_cast<uint8_t *>(
-                const_cast<char *>(part.data.data() + offset));
-            route.uploadHandler();
-          }
-          impl_->currentUpload.status = UPLOAD_FILE_END;
-          impl_->currentUpload.currentSize = 0;
-          impl_->currentUpload.buf = nullptr;
-          route.uploadHandler();
-        }
+  // As on the device, middlewares wrap route dispatch; one that does not call
+  // next() has answered the request itself.
+  const auto deliverUpload = [&](const std::function<void()> &callback) {
+    const auto parts = parseMultipart(contentType, body);
+    for (const auto &part : parts) {
+      if (part.filename.empty()) {
+        impl_->currentArgs.emplace_back(String(part.name),
+                                        String(part.data));
       }
-      route.handler();
-      handled = true;
-      break;
     }
-  }
-
-  if (!handled) {
-    for (auto &requestHandler : impl_->requestHandlers) {
-      if (requestHandler->canHandle(*this, impl_->currentMethod,
-                                    impl_->currentUri) &&
-          requestHandler->handle(*this, impl_->currentMethod,
-                                 impl_->currentUri)) {
+    for (const auto &part : parts) {
+      if (part.filename.empty())
+        continue;
+      impl_->currentUpload.name = part.name.c_str();
+      impl_->currentUpload.filename = part.filename.c_str();
+      impl_->currentUpload.totalSize = part.data.size();
+      impl_->currentUpload.status = UPLOAD_FILE_START;
+      impl_->currentUpload.currentSize = 0;
+      impl_->currentUpload.buf = nullptr;
+      callback();
+      for (size_t offset = 0; offset < part.data.size();
+           offset += UPLOAD_CHUNK_SIZE) {
+        impl_->currentUpload.status = UPLOAD_FILE_WRITE;
+        impl_->currentUpload.currentSize =
+            std::min(UPLOAD_CHUNK_SIZE, part.data.size() - offset);
+        impl_->currentUpload.buf = reinterpret_cast<uint8_t *>(
+            const_cast<char *>(part.data.data() + offset));
+        callback();
+      }
+      impl_->currentUpload.status = UPLOAD_FILE_END;
+      impl_->currentUpload.currentSize = 0;
+      impl_->currentUpload.buf = nullptr;
+      callback();
+    }
+  };
+  const auto dispatch = [&]() -> bool {
+    bool handled = false;
+    for (const auto &route : impl_->routes) {
+      const bool headMatchesGet =
+          impl_->currentMethod == HTTP_HEAD && route.method == HTTP_GET;
+      if (route.uri == impl_->currentUri &&
+          (route.method == impl_->currentMethod || route.method == HTTP_ANY ||
+           headMatchesGet)) {
+        if (route.uploadHandler &&
+            contentType.find("multipart/form-data") != std::string::npos) {
+          deliverUpload(route.uploadHandler);
+        }
+        route.handler();
         handled = true;
         break;
       }
     }
-  }
 
-  if (!handled) {
-    if (impl_->notFoundHandler) {
-      impl_->notFoundHandler();
-    } else {
-      send(404, "text/plain", "Not Found");
+    if (!handled) {
+      for (auto &requestHandler : impl_->requestHandlers) {
+        if (!requestHandler->canHandle(*this, impl_->currentMethod, impl_->currentUri))
+          continue;
+        if (contentType.find("multipart/form-data") != std::string::npos &&
+            requestHandler->canUpload(*this, impl_->currentUri)) {
+          deliverUpload([&]() { requestHandler->upload(*this, impl_->currentUri, impl_->currentUpload); });
+        }
+        if (requestHandler->handle(*this, impl_->currentMethod, impl_->currentUri)) {
+          handled = true;
+          break;
+        }
+      }
     }
-  }
 
-  ::close(client);
+    if (!handled) {
+      if (impl_->notFoundHandler) {
+        impl_->notFoundHandler();
+      } else {
+        send(404, "text/plain", "Not Found");
+      }
+    }
+    return true;
+  };
+  impl_->runMiddleware(*this, 0, dispatch);
+
+  _currentClient.stop();
+  simCloseSocket(client);
   impl_->resetRequest();
 }
 
@@ -748,16 +799,16 @@ void WebServer::collectHeaders(const char **headers, size_t count) {
 
 void WebServer::stop() {
   impl_->active = false;
-  if (impl_->fd >= 0) {
+  if (simSocketValid(impl_->fd)) {
     ::shutdown(impl_->fd, SHUT_RDWR);
-    ::close(impl_->fd);
-    impl_->fd = -1;
+    simCloseSocket(impl_->fd);
+    impl_->fd = kSimInvalidSocket;
   }
   if (impl_->worker.joinable())
     impl_->worker.join();
   std::lock_guard<std::mutex> lock(impl_->queueMutex);
   for (const auto &request : impl_->queue)
-    ::close(request.client);
+    simCloseSocket(request.client);
   impl_->queue.clear();
 }
 
@@ -765,19 +816,40 @@ void WebServer::addHandler(RequestHandler *handler) {
   impl_->requestHandlers.emplace_back(handler);
 }
 
+WebServer &WebServer::addMiddleware(Middleware *middleware) {
+  impl_->middlewares.push_back(middleware);
+  return *this;
+}
+
+WebServer &WebServer::addMiddleware(Middleware::Function fn) {
+  impl_->ownedMiddlewares.emplace_back(new MiddlewareFunction(std::move(fn)));
+  return addMiddleware(impl_->ownedMiddlewares.back().get());
+}
+
+WebServer &WebServer::removeMiddleware(Middleware *middleware) {
+  auto &list = impl_->middlewares;
+  list.erase(std::remove(list.begin(), list.end(), middleware), list.end());
+  auto &owned = impl_->ownedMiddlewares;
+  const auto same = [middleware](const std::unique_ptr<Middleware> &m) {
+    return m.get() == middleware;
+  };
+  owned.erase(std::remove_if(owned.begin(), owned.end(), same), owned.end());
+  return *this;
+}
+
 void WebServer::send(int code, const char *content_type, const char *content) {
   const char *body = content ? content : "";
   const size_t bodyLen = strlen(body);
-  impl_->emitHeaders(code, content_type, bodyLen);
+  impl_->emitHeaders(*this, code, content_type, bodyLen);
   if (impl_->currentMethod != HTTP_HEAD && bodyLen > 0)
-    sendAll(impl_->currentClient, body, bodyLen);
+    _currentClientWrite(body, bodyLen);
 }
 
 void WebServer::send_P(int code, const char *content_type, const char *content,
                        size_t len) {
-  impl_->emitHeaders(code, content_type, len);
+  impl_->emitHeaders(*this, code, content_type, len);
   if (impl_->currentMethod != HTTP_HEAD && content && len > 0)
-    sendAll(impl_->currentClient, content, len);
+    _currentClientWrite(content, len);
 }
 
 void WebServer::sendHeader(const char *name, const char *value, bool first) {
@@ -803,9 +875,9 @@ void WebServer::sendContent(const char *content) {
 
 void WebServer::sendContent(const char *content, size_t len) {
   if (!impl_->headersSent)
-    impl_->emitHeaders(200, "text/plain", len);
+    impl_->emitHeaders(*this, 200, "text/plain", len);
   if (impl_->currentMethod != HTTP_HEAD && content && len > 0)
-    sendAll(impl_->currentClient, content, len);
+    _currentClientWrite(content, len);
 }
 
 void WebServer::setContentLength(size_t len) {
@@ -862,14 +934,12 @@ bool WebServer::hasHeader(const char *name) {
 String WebServer::urlDecode(const String &str) {
   return String(urlDecodeStd(str.s));
 }
-NetworkClient WebServer::client() {
-  if (impl_->currentClient < 0)
-    return NetworkClient(-1);
-  const int fd = ::dup(impl_->currentClient);
-  if (fd < 0)
-    LOG_ERR("WEB", "[SIM] Failed to duplicate client socket: %s",
-            strerror(errno));
-  return NetworkClient(fd);
+NetworkClient WebServer::client() { return _currentClient; }
+size_t WebServer::_currentClientWrite(const char *buffer, size_t len) {
+  return _currentClient.write(reinterpret_cast<const uint8_t *>(buffer), len);
+}
+size_t WebServer::_currentClientWrite_P(const char *buffer, size_t len) {
+  return _currentClientWrite(buffer, len);
 }
 long WebServer::clientContentLength() {
   return static_cast<long>(impl_->requestContentLength);

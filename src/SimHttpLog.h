@@ -16,7 +16,7 @@ struct Entry {
   int status;
   size_t responseBytes;
   int curlExitCode;
-  const char *source; // "network", "mock", or "file"
+  const char *source; // "network", "route", "mock", or "file"
   unsigned long elapsedMs;
 };
 

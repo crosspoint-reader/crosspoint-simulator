@@ -1,4 +1,5 @@
 #include "HalDisplay.h"
+#include "SimScreenText.h"
 
 #include <BoardConfig.h>
 #include <GfxRenderer.h>
@@ -6,6 +7,8 @@
 
 #include <array>
 #include <atomic>
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -20,7 +23,27 @@ static SDL_Texture *texture = nullptr;
 // Render the simulator at full panel size. The previous 0.5x window was too
 // small. With 1:1 pixel mapping, the simulator can be used for testing fine
 // details.
-static constexpr int SIMULATOR_WINDOW_SCALE = 1;
+// CROSSPOINT_SIM_WINDOW_SCALE (e.g. 1.5, 2) enlarges only the OS window; the
+// logical size stays at panel pixels, so rendering, touch and screenshots are
+// unaffected. Invalid or out-of-range values fall back to 1.
+static float windowScale() {
+  static const float scale = [] {
+    const char *value = std::getenv("CROSSPOINT_SIM_WINDOW_SCALE");
+    if (!value || *value == '\0')
+      return 1.0f;
+
+    char *end = nullptr;
+    const float parsed = std::strtof(value, &end);
+    if (*end != '\0' || !(parsed >= 0.25f && parsed <= 8.0f))
+      return 1.0f;
+
+    return parsed;
+  }();
+  return scale;
+}
+static int scaledSize(int logical) {
+  return std::max(1, static_cast<int>(logical * windowScale() + 0.5f));
+}
 
 // Pixel buffer written by the render task, read by the main thread for
 // SDL_RenderPresent. On macOS, SDL calls must happen on the main thread.
@@ -62,6 +85,8 @@ struct ScreenshotEvent {
   bool handled = false;
 };
 
+// Script SHOT actions add to the schedule from the input path.
+std::mutex screenshotMutex;
 std::vector<ScreenshotEvent> screenshotEvents;
 bool screenshotEventsInitialized = false;
 const std::thread::id simulatorMainThread = std::this_thread::get_id();
@@ -94,6 +119,7 @@ void initializeScreenshotEvents() {
 }
 
 bool hasDueScreenshot() {
+  const std::lock_guard<std::mutex> lock(screenshotMutex);
   initializeScreenshotEvents();
   const unsigned long now = millis();
   for (const auto &event : screenshotEvents) {
@@ -142,6 +168,7 @@ bool saveRendererBmp(const std::string &path) {
 }
 
 void captureDueScreenshots() {
+  const std::lock_guard<std::mutex> lock(screenshotMutex);
   const unsigned long now = millis();
   for (auto &event : screenshotEvents) {
     if (event.handled || event.atMs > now)
@@ -251,6 +278,12 @@ void composeGrayscalePreview() {
 
 } // namespace
 
+void scheduleSimulatorScreenshot(const std::string &path) {
+  const std::lock_guard<std::mutex> lock(screenshotMutex);
+  initializeScreenshotEvents();
+  screenshotEvents.push_back({millis(), path});
+}
+
 static bool isPortraitOrientation(GfxRenderer::Orientation orientation) {
   return orientation == GfxRenderer::Portrait ||
          orientation == GfxRenderer::PortraitInverted;
@@ -260,11 +293,31 @@ static void getLogicalWindowSize(GfxRenderer::Orientation orientation,
                                  int *width, int *height) {
   const bool isPortrait = isPortraitOrientation(orientation);
   *width =
-      (isPortrait ? HalDisplay::DISPLAY_HEIGHT : HalDisplay::DISPLAY_WIDTH) *
-      SIMULATOR_WINDOW_SCALE;
+      isPortrait ? HalDisplay::DISPLAY_HEIGHT : HalDisplay::DISPLAY_WIDTH;
   *height =
-      (isPortrait ? HalDisplay::DISPLAY_WIDTH : HalDisplay::DISPLAY_HEIGHT) *
-      SIMULATOR_WINDOW_SCALE;
+      isPortrait ? HalDisplay::DISPLAY_WIDTH : HalDisplay::DISPLAY_HEIGHT;
+}
+
+// Optional on-screen window placement: CROSSPOINT_SIM_WINDOW_POS="x,y" places
+// the window (default: the system picks); its size follows
+// CROSSPOINT_SIM_WINDOW_SCALE (see windowScale()).
+
+// CROSSPOINT_SIM_WINDOW_BORDERLESS=1 opens the window without a frame or title bar.
+static bool windowBorderless() {
+  const char *value = std::getenv("CROSSPOINT_SIM_WINDOW_BORDERLESS");
+  return value && value[0] == '1';
+}
+
+static void windowPosition(int *x, int *y) {
+  *x = SDL_WINDOWPOS_UNDEFINED;
+  *y = SDL_WINDOWPOS_UNDEFINED;
+  const char *value = std::getenv("CROSSPOINT_SIM_WINDOW_POS");
+  int px = 0;
+  int py = 0;
+  if (value && std::sscanf(value, "%d,%d", &px, &py) == 2) {
+    *x = px;
+    *y = py;
+  }
 }
 
 static void applyWindowGeometryIfNeeded(GfxRenderer::Orientation orientation) {
@@ -277,7 +330,7 @@ static void applyWindowGeometryIfNeeded(GfxRenderer::Orientation orientation) {
   if (winW == currentWindowWidth && winH == currentWindowHeight)
     return;
 
-  SDL_SetWindowSize(window, winW, winH);
+  SDL_SetWindowSize(window, scaledSize(winW), scaledSize(winH));
   SDL_RenderSetLogicalSize(sdl_renderer, winW, winH);
   currentWindowWidth = winW;
   currentWindowHeight = winH;
@@ -294,6 +347,24 @@ HalDisplay::~HalDisplay() {}
 #define SIMULATOR_CONTROLLER_TITLE "SSD1677"
 #endif
 
+const char* HalDisplay::controllerName() const {
+  switch (BoardConfig::ACTIVE.displayController) {
+    case BoardConfig::DisplayController::UC8253:
+      return "UC8253";
+    case BoardConfig::DisplayController::UC8279C:
+      return "UC8279C";
+    case BoardConfig::DisplayController::UC8179:
+      return "UC8179";
+    case BoardConfig::DisplayController::UC8279:
+      return "UC8279";
+    case BoardConfig::DisplayController::Epdiy:
+      return "EPDiy";
+    case BoardConfig::DisplayController::SSD1677:
+    default:
+      return "SSD1677";
+  }
+}
+
 #if defined(SIMULATOR_DEVICE_PICCO)
 static constexpr const char *WINDOW_TITLE = "Simulator - BOOX Picco";
 #elif defined(SIMULATOR_DEVICE_EEGO_A4)
@@ -301,6 +372,9 @@ static constexpr const char *WINDOW_TITLE = "Simulator - EEGO A4 (UC8279C)";
 #elif defined(SIMULATOR_DEVICE_METALIO_EINK4)
 static constexpr const char *WINDOW_TITLE =
     "Simulator - Metalio E-Ink 4 (SSD1677)";
+#elif defined(SIMULATOR_DEVICE_METALIO_EINK4_PLUS)
+static constexpr const char *WINDOW_TITLE =
+    "Simulator - Metalio E-Ink 4 Plus (EPDiy)";
 #elif defined(SIMULATOR_DEVICE_PAPERMONO)
 static constexpr const char *WINDOW_TITLE =
     "Simulator - M5Stack PaperMono (SSD1677)";
@@ -327,6 +401,12 @@ static constexpr const char *WINDOW_TITLE =
 #undef SIMULATOR_CONTROLLER_TITLE
 
 void HalDisplay::begin() {
+#ifdef SDL_HINT_WINDOWS_DPI_AWARENESS
+  // Windows scales a DPI-unaware window by the display scale (300 % on a 4K
+  // screen turns 480x800 into 1440x2400). Declaring awareness keeps the window
+  // at panel pixels.
+  SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+#endif
   if (SDL_Init(SDL_INIT_VIDEO) < 0) {
     std::cerr << "SDL could not initialize! SDL_Error: " << SDL_GetError()
               << std::endl;
@@ -340,9 +420,13 @@ void HalDisplay::begin() {
 
   // SDL_WINDOW_ALLOW_HIGHDPI lets the renderer use full Retina/HiDPI pixels on
   // macOS so we get crisp 1:1 rendering instead of a blurry upscale.
-  window = SDL_CreateWindow(WINDOW_TITLE, SDL_WINDOWPOS_UNDEFINED,
-                            SDL_WINDOWPOS_UNDEFINED, winW, winH,
-                            SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI);
+  int winX = 0;
+  int winY = 0;
+  windowPosition(&winX, &winY);
+  window = SDL_CreateWindow(WINDOW_TITLE, winX, winY, scaledSize(winW),
+                            scaledSize(winH),
+                            SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI |
+                                (windowBorderless() ? SDL_WINDOW_BORDERLESS : 0));
   sdl_renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
 
   // Keep all rendering logic in logical (winW×winH) coordinates; SDL maps to
@@ -363,6 +447,7 @@ void HalDisplay::begin(bool /*seamless*/) { begin(); }
 
 void HalDisplay::clearScreen(uint8_t color) const {
   memset(getFrameBuffer(), color, BUFFER_SIZE);
+  sim_screen_text::clear();
 }
 
 void HalDisplay::drawImage(const uint8_t *imageData, uint16_t x, uint16_t y,
@@ -438,6 +523,7 @@ void HalDisplay::refreshDisplay(RefreshMode /*mode*/, bool /*turnOffScreen*/) {
   const uint8_t *fb = getFrameBuffer();
   snapshotBwBase(fb);
   renderBwPixels(fb);
+  sim_screen_text::flush();
 }
 
 // Called from the main thread (simulator_main.cpp) to push pixels to SDL.

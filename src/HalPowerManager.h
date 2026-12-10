@@ -6,6 +6,7 @@
 #include <freertos/semphr.h>
 
 #include <cassert>
+#include <cstdlib>
 
 #include "HalGPIO.h"
 
@@ -46,6 +47,7 @@ public:
   // Setup wake up GPIO and enter deep sleep
   // Should be called inside main loop() to handle the currentLockMode
   void startDeepSleep(HalGPIO &gpio, bool wakeOnHeldButton = false) const;
+  [[noreturn]] void sleepOnExpanderKey() const { std::abort(); }
 
 #if FREEINK_DEVICE_PICCO
   bool holdWhileUsbPowered(HalGPIO &gpio,
@@ -55,6 +57,9 @@ public:
 
   // Get battery percentage (range 0-100)
   uint16_t getBatteryPercentage() const;
+
+  // One fresh reading; false when the battery cannot be read.
+  bool readBatteryPercentage(uint16_t &percent) const;
 
   // RAII helper class to manage power saving locks
   // Usage: create an instance of Lock in a scope to disable power saving, for
