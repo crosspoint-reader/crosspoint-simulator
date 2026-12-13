@@ -26,6 +26,13 @@ void HalClock::setTimezone(const char *posixTz) {
   tzset();
 }
 
+bool HalClock::utcNow(time_t &out) const {
+  if (!_available)
+    return false;
+  out = std::time(nullptr);
+  return true;
+}
+
 bool HalClock::localTime(struct tm &out) const {
   if (!_available)
     return false;

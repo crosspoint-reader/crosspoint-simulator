@@ -1069,6 +1069,6 @@ void HalGPIO::startDeepSleep() {
     SDL_Delay(10);
   }
 }
-bool HalGPIO::verifyPowerButtonWakeup() { return true; }
+bool HalGPIO::verifyPowerButtonWakeup(unsigned long) { return true; }
 
 HalGPIO gpio;

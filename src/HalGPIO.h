@@ -110,7 +110,9 @@ public:
 
   // Verify power button was held long enough after wakeup.
   // The host wake path is synthetic, so verification always succeeds.
-  bool verifyPowerButtonWakeup();
+  bool verifyPowerButtonWakeup(unsigned long minimumHoldMs = 0);
+  // Simulator has no touch interrupt line, so an idle wait never ends on one.
+  bool consumeTouchEdge() { return false; }
   bool isPowerButtonPhysicallyPressed() const { return true; }
 
   // Check if USB is connected

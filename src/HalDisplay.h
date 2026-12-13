@@ -88,6 +88,13 @@ public:
   // Power management
   void deepSleep();
   void controllerIdle() {}
+  void refreshVcom() {}
+  void imageGrayLevels(uint8_t levels[4]) const {
+    levels[0] = 0;
+    levels[1] = 85;
+    levels[2] = 170;
+    levels[3] = 255;
+  }
 
   // Access to frame buffer
   uint8_t *getFrameBuffer() const;

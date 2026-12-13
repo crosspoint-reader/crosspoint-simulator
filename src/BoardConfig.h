@@ -250,6 +250,8 @@ struct ViewableInsets {
   uint8_t left = 3;
 };
 
+constexpr int8_t PIN_UNASSIGNED = -1;
+
 struct BoardProfile {
   Board board;
   const char *name;
@@ -260,6 +262,11 @@ struct BoardProfile {
     int8_t up;
     int8_t down;
     int8_t toggleSwitch = -1;
+    int8_t back = PIN_UNASSIGNED;
+    int8_t left = PIN_UNASSIGNED;
+    int8_t right = PIN_UNASSIGNED;
+    int8_t power = PIN_UNASSIGNED;
+    int8_t adcLadderPin = PIN_UNASSIGNED;
   } input;
   ViewableInsets viewableInsets = {};
   uint16_t displayWidth = 800;
@@ -296,22 +303,22 @@ inline constexpr BoardProfile XTEINK_X4 = {Board::XteinkX4, "xteink_x4",
                                            InputStyle::XteinkAdcLadder,
                                            X4_DISPLAY_CONTROLLER,
                                            X4_DISPLAY_CONTROLLER_VARIANT,
-                                           {4, 5}};
+                                           {.up = 4, .down = 5, .left = 1, .right = 2}};
 inline constexpr BoardProfile XTEINK_X3 = {Board::XteinkX3, "xteink_x3",
                                            InputStyle::XteinkAdcLadder,
-                                           DisplayController::UC8253, 0, {4, 5}};
+                                           DisplayController::UC8253, 0, {.up = 4, .down = 5, .left = 1, .right = 2}};
 inline constexpr BoardProfile XTEINK_X3_UC8279 = {
     Board::XteinkX3Uc8279, "xteink_x3_uc8279", InputStyle::XteinkAdcLadder,
-    DisplayController::UC8279, 0, {4, 5}};
+    DisplayController::UC8279, 0, {.up = 4, .down = 5, .left = 1, .right = 2}};
 inline constexpr BoardProfile XTEINK_X4_PRO = {
     Board::XteinkX4Pro, "xteink_x4_pro", InputStyle::DigitalButtons,
     X4_DISPLAY_CONTROLLER,
-    X4_DISPLAY_CONTROLLER_VARIANT, {0, 7}, {}, 800, 480,
+    X4_DISPLAY_CONTROLLER_VARIANT, {.up = 0, .down = 7, .left = 1, .right = 2}, {}, 800, 480,
     {TouchController::Gt911}};
 inline constexpr BoardProfile XTEINK_X4_CLASSIC = {
     Board::XteinkX4Classic, "xteink_x4_classic", InputStyle::DigitalButtons,
     X4_DISPLAY_CONTROLLER,
-    X4_DISPLAY_CONTROLLER_VARIANT, {0, 7}, {9, 7, 3, 7}};
+    X4_DISPLAY_CONTROLLER_VARIANT, {.up = 0, .down = 7, .left = 1, .right = 2}, {9, 7, 3, 7}};
 inline constexpr BoardProfile STICKY = {
     Board::Sticky, "sticky", InputStyle::DigitalConfirmPowerHold,
     DisplayController::SSD1677, 0, {5, 6}, {}, 800, 480, {TouchController::Gt911}};
@@ -372,7 +379,7 @@ inline constexpr BoardProfile PICCO = {
 // option selects it yet.
 inline constexpr BoardProfile ONEPAGE = {
     Board::OnePage, "onepage", InputStyle::OnePageAdcLadder,
-    DisplayController::SSD1677, 0, {6, 9}, {0, 0, 0, 0}};
+    DisplayController::SSD1677, 0, {.up = 6, .down = 9, .adcLadderPin = 4}, {0, 0, 0, 0}};
 
 #if defined(SIMULATOR_DEVICE_PICCO)
 inline constexpr BoardProfile DEFAULT_DEVICE = PICCO;
@@ -458,6 +465,11 @@ inline bool hasTouch() {
          isEegoA4() || isPicco();
 }
 inline bool hasHomeKey() { return isX4Pro() || isMetalioEInk4() || isEegoA4() || isMetalioEInk4Plus(); }
+inline bool hasHorizontalKeys() {
+  return ACTIVE.input.left != PIN_UNASSIGNED ||
+         ACTIVE.input.right != PIN_UNASSIGNED ||
+         ACTIVE.input.adcLadderPin != PIN_UNASSIGNED;
+}
 inline bool hasPwmFrontlight() { return isX4Pro() || isPaperMono() || isMetalioEInk4Plus(); }
 inline bool hasI2cFrontlight() { return isEegoA4() || isPicco(); }
 
