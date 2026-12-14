@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,8 @@
 #endif
 
 #include "SimHttpRoutes.h"
+
+#include "SimHttpLog.h"
 
 namespace sim_http_fetch {
 
@@ -330,16 +333,29 @@ inline bool fetch(const std::string& url, const char* method, const std::map<std
                   const std::string& basicAuth, const char* body, Response& out, bool followRedirects = true,
                   const Timeouts& timeouts = {}) {
   out = Response{};
+  const auto started = std::chrono::steady_clock::now();
+  const char* source = "network";
+  bool ok = true;
   const sim_http_routes::Result route =
       sim_http_routes::respond(url, method, headers, out.statusCode, out.headers, out.body);
-  if (route == sim_http_routes::Result::Answered) return true;
-  if (route == sim_http_routes::Result::Refused) {
+  if (route == sim_http_routes::Result::Answered) {
+    source = "route";
+  } else if (route == sim_http_routes::Result::Refused) {
+    source = "route";
     out.curlExitCode = 7;  // what curl reports when it cannot connect
-    return false;
+    ok = false;
+  } else if (fetchFromMockRoot(url, out)) {
+    source = "mock";
+  } else if (fetchFromFileUrl(url, out)) {
+    source = "file";
+  } else {
+    ok = fetchWithCurl(url, method, headers, basicAuth, body, out, followRedirects, timeouts);
   }
-  if (fetchFromMockRoot(url, out)) return true;
-  if (fetchFromFileUrl(url, out)) return true;
-  return fetchWithCurl(url, method, headers, basicAuth, body, out, followRedirects, timeouts);
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  sim_http_log::record({method, url, headers, basicAuth, body, out.statusCode, out.body.size(), out.curlExitCode,
+                        source,
+                        static_cast<unsigned long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count())});
+  return ok;
 }
 
 }  // namespace sim_http_fetch
