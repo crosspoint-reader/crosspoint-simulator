@@ -80,7 +80,8 @@ public:
   void displayBufferAsync(RefreshMode mode = RefreshMode::FAST_REFRESH);
   void waitRefreshComplete();
   bool supportsAsyncRefresh() const;
-  void displayWindow(int x, int y, int w, int h);
+  void displayWindow(int x, int y, int w, int h, bool turnOffScreen = false);
+  void displayGrayBuffer(bool turnOffScreen, void (*idleWork)(void* ctx), void* ctx);
   void refreshDisplay(RefreshMode mode = RefreshMode::FAST_REFRESH,
                       bool turnOffScreen = false);
   void setBusyWaitSliceHook(bool (*)(int8_t, uint8_t)) {}
@@ -120,9 +121,7 @@ public:
   void copyGrayscaleMsbBuffers(const uint8_t *msbBuffer);
   void cleanupGrayscaleBuffers(const uint8_t *bwBuffer);
 
-  void displayGrayBuffer(bool turnOffScreen = false,
-                         const unsigned char *lut = nullptr,
-                         bool factoryMode = false);
+  void displayGrayBuffer(bool turnOffScreen = false);
 
   // The simulator intentionally advertises strip grayscale support so host
   // builds exercise the same low-memory path as the device firmware, and so

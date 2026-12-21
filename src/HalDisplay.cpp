@@ -513,7 +513,12 @@ void HalDisplay::waitRefreshComplete() {}
 
 bool HalDisplay::supportsAsyncRefresh() const { return false; }
 
-void HalDisplay::displayWindow(int, int, int, int) {
+void HalDisplay::displayGrayBuffer(bool, void (*idleWork)(void*), void* ctx) {
+  if (idleWork) idleWork(ctx);
+  composeGrayscalePreview();
+}
+
+void HalDisplay::displayWindow(int, int, int, int, bool) {
   refreshDisplay(RefreshMode::FAST_REFRESH, false);
 }
 
@@ -684,7 +689,7 @@ void HalDisplay::cleanupGrayscaleBuffers(const uint8_t *bwBuffer) {
     clearGrayscalePlanes();
   }
 }
-void HalDisplay::displayGrayBuffer(bool, const unsigned char *, bool) {
+void HalDisplay::displayGrayBuffer(bool) {
   composeGrayscalePreview();
 }
 
