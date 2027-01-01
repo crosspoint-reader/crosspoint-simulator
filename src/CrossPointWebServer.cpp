@@ -908,7 +908,7 @@ void handleClientRequest(CrossPointWebServer *owner, NativeServerState &state,
     }
     HalFile file = Storage.open(path.c_str());
     const bool ok = file && file.isDirectory()
-                        ? (file.close(), Storage.rmdir(path.c_str()))
+                        ? (file.close(), Storage.removeDir(path.c_str()))
                         : (file.close(), Storage.remove(path.c_str()));
     sendResponse(client, ok ? 200 : 500, "text/plain",
                  ok ? "Deleted" : "Delete failed");
@@ -955,7 +955,7 @@ void handleClientRequest(CrossPointWebServer *owner, NativeServerState &state,
       HalFile existing = Storage.open(dest.c_str());
       const bool removed =
           existing && existing.isDirectory()
-              ? (existing.close(), Storage.rmdir(dest.c_str()))
+              ? (existing.close(), Storage.removeDir(dest.c_str()))
               : (existing.close(), Storage.remove(dest.c_str()));
       if (!removed) {
         sendResponse(client, 500, "text/plain",

@@ -436,12 +436,13 @@ static bool removeDirRecursive(const std::string &full) {
   return ::rmdir(full.c_str()) == 0;
 }
 
+// As with SdFat, only an empty folder goes. removeDir() is the recursive one.
 bool HalStorage::rmdir(const char *path) {
   std::string full = resolveStoragePath(path);
   if (full.empty()) {
     return false;
   }
-  return removeDirRecursive(full);
+  return ::rmdir(full.c_str()) == 0;
 }
 bool HalStorage::removeDir(const char *path) {
   std::string full = resolveStoragePath(path);

@@ -64,6 +64,7 @@ python3 tests/check-profile-selection.py
 sh tests/run-picco.sh
 sh tests/run-eego.sh
 sh tests/run-metalio.sh
+sh tests/run-storage.sh
 ```
 
 The Picco test runs with and without `NDEBUG`, checks capabilities and input
