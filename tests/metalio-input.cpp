@@ -164,7 +164,7 @@ int main() {
   until(790);
   assert(gpio.getHeldTime() >= 100);
   until(830);
-  assert(!gpio.isPressed(HalGPIO::BTN_UP));
+  assert(!gpio.isPressed(HalGPIO::BTN_UP) && gpio.getHeldTime() >= 100);
   until(870);
   assert(gpio.isCapacitivePagePressed(HalGPIO::BTN_DOWN));
   until(970);
@@ -201,7 +201,7 @@ int main() {
   assert(gpio.isPressed(HalGPIO::BTN_UP));
   assert(releaseEdges[HalGPIO::BTN_UP] == 2);
   until(2470);
-  assert(!gpio.isPressed(HalGPIO::BTN_UP));
+  assert(!gpio.isPressed(HalGPIO::BTN_UP) && gpio.getHeldTime() >= 200);
   assert(buttonEdges[HalGPIO::BTN_UP] == 3 &&
          releaseEdges[HalGPIO::BTN_UP] == 3);
   until(2520);

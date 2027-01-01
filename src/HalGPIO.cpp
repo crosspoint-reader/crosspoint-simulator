@@ -58,7 +58,14 @@ static const SDL_Scancode buttonScancode[NUM_BUTTONS] = {
 
 static bool pressedThisFrame[NUM_BUTTONS] = {};
 static bool releasedThisFrame[NUM_BUTTONS] = {};
-static unsigned long buttonPressTime[NUM_BUTTONS] = {};
+static bool keyboardButtonDown[NUM_BUTTONS] = {};
+// As in the SDK's InputManager: one timer for all buttons, from the first press
+// until every button is up, and one for Power. Both keep their value after the
+// release, because the firmware reads the held time in the pass that reports it.
+static unsigned long holdStartedAt = 0;
+static unsigned long holdEndedAt = 0;
+static unsigned long powerPressedAt = 0;
+static unsigned long powerReleasedAt = 0;
 static bool syntheticButtonDown[NUM_BUTTONS] = {};
 static bool simulatorSleepRequested = false;
 static bool coverButtonDown[NUM_BUTTONS] = {};
@@ -320,15 +327,54 @@ bool parseTouchSpec(const std::string &detail, float &x1, float &y1, float &x2,
   return true;
 }
 
+// A button is down while any source holds it: the keyboard, a script or the S
+// shortcut, or a cover key.
+bool buttonDown(int button) {
+  return keyboardButtonDown[button] || syntheticButtonDown[button] ||
+         coverButtonDown[button];
+}
+
+bool anyButtonDown() {
+  for (int i = 0; i < NUM_BUTTONS; i++) {
+    if (buttonDown(i))
+      return true;
+  }
+  return false;
+}
+
+// Changes one source. Edges and timers follow the button as a whole, so a
+// second source neither restarts the held time nor ends it early.
+void setButtonSource(bool *source, int button, bool down) {
+  const bool wasDown = buttonDown(button);
+  const bool anyWasDown = anyButtonDown();
+  source[button] = down;
+  if (buttonDown(button) == wasDown)
+    return;
+  // The held time is measured with SDL_GetTicks() for every source: mixing
+  // clocks could underflow and look like an immediate long press.
+  const unsigned long now = SDL_GetTicks();
+  if (down) {
+    pressedThisFrame[button] = true;
+    if (!anyWasDown)
+      holdStartedAt = now;
+    if (button == HalGPIO::BTN_POWER)
+      powerPressedAt = now;
+  } else {
+    releasedThisFrame[button] = true;
+    if (!anyButtonDown())
+      holdEndedAt = now;
+    if (button == HalGPIO::BTN_POWER)
+      powerReleasedAt = now;
+  }
+}
+
 void requestSimulatorSleep() {
   simulatorSleepRequested = true;
   // Current CrossPoint firmware sleeps on a held physical power button. Keep
   // the compatibility latch above for older consumers, and also drive the
   // current public HalGPIO state so the S shortcut follows the real firmware
   // sleep path.
-  pressedThisFrame[HalGPIO::BTN_POWER] = true;
-  syntheticButtonDown[HalGPIO::BTN_POWER] = true;
-  buttonPressTime[HalGPIO::BTN_POWER] = SDL_GetTicks();
+  setButtonSource(syntheticButtonDown, HalGPIO::BTN_POWER, true);
 }
 
 bool buttonAvailable(int button) {
@@ -349,22 +395,12 @@ void beginCoverButton(int button) {
   if ((!BoardConfig::isMetalioEInk4() && !BoardConfig::isMetalioEInk4Plus()) ||
       coverButtonDown[button])
     return;
-  coverButtonDown[button] = true;
   capacitivePagePressedThisFrame = true;
-  if (!syntheticButtonDown[button] &&
-      !SDL_GetKeyboardState(nullptr)[buttonScancode[button]]) {
-    pressedThisFrame[button] = true;
-    buttonPressTime[button] = SDL_GetTicks();
-  }
+  setButtonSource(coverButtonDown, button, true);
 }
 
 void endCoverButton(int button) {
-  if (!coverButtonDown[button])
-    return;
-  coverButtonDown[button] = false;
-  if (!syntheticButtonDown[button] &&
-      !SDL_GetKeyboardState(nullptr)[buttonScancode[button]])
-    releasedThisFrame[button] = true;
+  setButtonSource(coverButtonDown, button, false);
 }
 
 std::string uppercase(std::string value) {
@@ -569,23 +605,12 @@ void processSyntheticEvents() {
     }
     switch (event.action) {
     case SyntheticAction::KeyDown:
-      if (!buttonAvailable(event.button))
-        break;
-      // Held-time calculations use SDL_GetTicks() for real keyboard events;
-      // synthetic presses must use the same clock origin to avoid unsigned
-      // underflow being mistaken for an immediate long press.
-      if (!coverButtonDown[event.button]) {
-        pressedThisFrame[event.button] = true;
-        buttonPressTime[event.button] = SDL_GetTicks();
-      }
-      syntheticButtonDown[event.button] = true;
+      if (buttonAvailable(event.button))
+        setButtonSource(syntheticButtonDown, event.button, true);
       break;
     case SyntheticAction::KeyUp:
-      if (!buttonAvailable(event.button))
-        break;
-      if (!coverButtonDown[event.button])
-        releasedThisFrame[event.button] = true;
-      syntheticButtonDown[event.button] = false;
+      if (buttonAvailable(event.button))
+        setButtonSource(syntheticButtonDown, event.button, false);
       break;
     case SyntheticAction::CoverDown:
       beginCoverButton(event.button);
@@ -643,10 +668,12 @@ static void clearButtonState() {
   for (int i = 0; i < NUM_BUTTONS; i++) {
     pressedThisFrame[i] = false;
     releasedThisFrame[i] = false;
-    buttonPressTime[i] = 0;
+    keyboardButtonDown[i] = false;
     syntheticButtonDown[i] = false;
     coverButtonDown[i] = false;
   }
+  holdStartedAt = holdEndedAt = 0;
+  powerPressedAt = powerReleasedAt = 0;
   touchState = {};
   activeSwipe = nullptr;
   homeKeyDown = false;
@@ -780,12 +807,8 @@ void HalGPIO::update() {
         continue;
       }
       int btn = scancodeToButton(e.key.keysym.scancode);
-      if (btn >= 0 && buttonAvailable(btn)) {
-        if (!coverButtonDown[btn]) {
-          pressedThisFrame[btn] = true;
-          buttonPressTime[btn] = SDL_GetTicks();
-        }
-      }
+      if (btn >= 0 && buttonAvailable(btn))
+        setButtonSource(keyboardButtonDown, btn, true);
     } else if (e.type == SDL_KEYUP) {
       if (e.key.keysym.scancode == SDL_SCANCODE_PAGEUP ||
           e.key.keysym.scancode == SDL_SCANCODE_PAGEDOWN) {
@@ -798,10 +821,8 @@ void HalGPIO::update() {
         continue;
       }
       int btn = scancodeToButton(e.key.keysym.scancode);
-      if (btn >= 0 && buttonAvailable(btn)) {
-        if (!coverButtonDown[btn])
-          releasedThisFrame[btn] = true;
-      }
+      if (btn >= 0 && buttonAvailable(btn))
+        setButtonSource(keyboardButtonDown, btn, false);
     } else if (e.type == SDL_MOUSEBUTTONDOWN &&
                e.button.button == SDL_BUTTON_LEFT) {
       const float logicalNx =
@@ -836,11 +857,8 @@ void HalGPIO::update() {
 }
 
 bool HalGPIO::isPressed(uint8_t buttonIndex) const {
-  if (buttonIndex >= NUM_BUTTONS || !buttonAvailable(buttonIndex))
-    return false;
-  const uint8_t *state = SDL_GetKeyboardState(NULL);
-  return state[buttonScancode[buttonIndex]] ||
-         syntheticButtonDown[buttonIndex] || coverButtonDown[buttonIndex];
+  return buttonIndex < NUM_BUTTONS && buttonAvailable(buttonIndex) &&
+         buttonDown(buttonIndex);
 }
 
 bool HalGPIO::rawInputActive() {
@@ -879,29 +897,12 @@ bool HalGPIO::wasAnyReleased() const {
 }
 
 unsigned long HalGPIO::getHeldTime() const {
-  // Return the longest held time among all currently pressed buttons
-  unsigned long now = SDL_GetTicks();
-  unsigned long maxHeld = 0;
-  const uint8_t *state = SDL_GetKeyboardState(NULL);
-  for (int i = 0; i < NUM_BUTTONS; i++) {
-    if (buttonAvailable(i) &&
-        (state[buttonScancode[i]] || syntheticButtonDown[i] ||
-         coverButtonDown[i]) &&
-        buttonPressTime[i] > 0) {
-      unsigned long held = now - buttonPressTime[i];
-      if (held > maxHeld)
-        maxHeld = held;
-    }
-  }
-  return maxHeld;
+  return (anyButtonDown() ? SDL_GetTicks() : holdEndedAt) - holdStartedAt;
 }
 
 unsigned long HalGPIO::getPowerButtonHeldTime() const {
-  const uint8_t *state = SDL_GetKeyboardState(NULL);
-  if ((!state[buttonScancode[BTN_POWER]] && !syntheticButtonDown[BTN_POWER]) ||
-      buttonPressTime[BTN_POWER] == 0)
-    return 0;
-  return SDL_GetTicks() - buttonPressTime[BTN_POWER];
+  return (buttonDown(BTN_POWER) ? SDL_GetTicks() : powerReleasedAt) -
+         powerPressedAt;
 }
 
 bool HalGPIO::wasCapacitivePagePressed() const {

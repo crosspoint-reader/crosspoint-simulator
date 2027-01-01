@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
   setenv("CROSSPOINT_SIM_SLIDE_SWITCH", "off", 1);
   setenv("CROSSPOINT_SIM_INPUT_SCRIPT",
          "20:SWITCH_ON;140:SWITCH_OFF;240:ENTER;360:UP;480:DOWN;600:POWER;"
-         "720:BACK;840:LEFT;960:RIGHT;1080:HOME;1200:PREV;1320:NEXT;2000:POWER",
+         "720:BACK;840:LEFT;960:RIGHT;1080:HOME;1200:PREV;1320:NEXT;3000:POWER",
          1);
   gpio.begin();
   assert(BoardConfig::isPicco() && FREEINK_DEVICE_PICCO == 1);
@@ -138,6 +138,37 @@ int main(int argc, char **argv) {
   assert(!gpio.isToggleSwitchOn());
   key(SDL_SCANCODE_T, false);
 
+  // The held time stays readable in the pass that reports the release, and one
+  // timer runs from the first press until every button is up.
+  key(SDL_SCANCODE_RETURN, true);
+  SDL_Delay(40);
+  key(SDL_SCANCODE_RETURN, false);
+  const auto held = gpio.getHeldTime();
+  assert(gpio.wasReleased(HalGPIO::BTN_CONFIRM) && held >= 40);
+  SDL_Delay(5);
+  frame();
+  assert(!gpio.wasAnyReleased() && gpio.getHeldTime() == held);
+  auto startedAt = SDL_GetTicks();
+  key(SDL_SCANCODE_RETURN, true);
+  key(SDL_SCANCODE_RETURN, false);
+  assert(gpio.getHeldTime() <= SDL_GetTicks() - startedAt);
+  key(SDL_SCANCODE_UP, true);
+  SDL_Delay(40);
+  startedAt = SDL_GetTicks();
+  key(SDL_SCANCODE_P, true);
+  key(SDL_SCANCODE_UP, false);
+  assert(gpio.wasReleased(HalGPIO::BTN_UP) && gpio.getHeldTime() >= 40);
+  const auto powerHeldSoFar = gpio.getPowerButtonHeldTime();
+  assert(powerHeldSoFar <= SDL_GetTicks() - startedAt);
+  SDL_Delay(40);
+  key(SDL_SCANCODE_P, false);
+  const auto powerHeld = gpio.getPowerButtonHeldTime();
+  assert(gpio.wasReleased(HalGPIO::BTN_POWER) && powerHeld >= 40 &&
+         gpio.getHeldTime() >= powerHeld + 40);
+  SDL_Delay(5);
+  frame();
+  assert(gpio.getPowerButtonHeldTime() == powerHeld);
+
   const float corners[][4] = {
       {0, 1, 1, 0}, {1, 1, 0, 0}, {1, 0, 0, 1}, {0, 0, 1, 1}};
   for (int orientation = 0; orientation < 4; ++orientation) {
@@ -166,6 +197,17 @@ int main(int argc, char **argv) {
     key(code, false);
     assert(!gpio.wasAnyReleased());
   }
+  // S holds Power until the simulator sleeps. A tap of the Power key meanwhile
+  // must not end that hold.
+  key(SDL_SCANCODE_S, true);
+  key(SDL_SCANCODE_S, false);
+  SDL_Delay(40);
+  key(SDL_SCANCODE_P, true);
+  assert(!gpio.wasAnyPressed());
+  key(SDL_SCANCODE_P, false);
+  assert(!gpio.wasAnyReleased() && gpio.isPressed(HalGPIO::BTN_POWER));
+  SDL_Delay(40);
+  assert(gpio.getPowerButtonHeldTime() >= 80 && gpio.getHeldTime() >= 80);
   const bool heldWake = argc > 1 && std::strcmp(argv[1], "held") == 0;
   if (heldWake) {
     key(SDL_SCANCODE_T, true);
